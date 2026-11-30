@@ -772,7 +772,8 @@ def exec_cause(rc, secs, timeout, shell_rc, error=None, outer_timeout=False, kil
         return "platform", None, "runsc exec failed to run the command"
     if rc is not None and rc > 128 and shell_rc != rc:
         sig = rc - 128
-        who = "the shell" if shell_rc is None else "the wrapper around the shell (the shell itself exited %d)" % shell_rc
+        who = ("the shell, or the timeout around it," if shell_rc is None else
+               "the timeout around the shell (the shell itself exited %d)" % shell_rc)
         return "killed_in_sandbox", sig, "%s died of signal %d (%s), sent from inside the sandbox" % (
             who, sig, signal_name(sig) or "?")
     return "exited", None, None
@@ -1367,6 +1368,22 @@ class Sandbox:
         except Exception:
             return False
 
+    def sentry_now(self):
+        """The sentry's pid: the sampler's, else the sandbox pid in runsc's state file (the sampler finds the sentry
+        only on its next pass, seconds after a create)."""
+        if self.sentry_pid:
+            return self.sentry_pid
+        try:
+            for f in os.listdir(self.state_dir):
+                if f.endswith(".state"):
+                    sbx = json.load(open(os.path.join(self.state_dir, f))).get("sandbox") or {}
+                    pid = sbx.get("pid") or sbx.get("Pid")
+                    if pid:
+                        return int(pid)
+        except (OSError, ValueError):
+            pass
+        return None
+
     def mark_lost(self, reason):
         """The sandbox's processes are gone: record why (lost_cause_from) beside the reason, once, and which command
         ran last before it went: the newest started one that ran (one runsc exec could not even start, status 128
@@ -1448,7 +1465,8 @@ class Sandbox:
                "cmd_chars": len(cmd)}
         self.exec_hist.append(rec)
         SRV.enf_open(self.id, st.exec_id, t0)
-        cpu0 = proc_tree_cpu_ticks(self.sentry_pid)[0] if self.sentry_pid else None
+        sentry = self.sentry_now()
+        cpu0 = proc_tree_cpu_ticks(sentry)[0] if sentry else None
         try:
             argv = self.exec_argv(user, env, timeout)
             p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1487,7 +1505,7 @@ class Sandbox:
         t1 = now()
         kills = SRV.enf_kills_between(self.id, t0, t1)
         peak = SRV.enf_close(self.id, st.exec_id)
-        cpu1 = proc_tree_cpu_ticks(self.sentry_pid)[0] if self.sentry_pid and cpu0 is not None else None
+        cpu1 = proc_tree_cpu_ticks(sentry)[0] if cpu0 is not None else None
         cause, sig, detail = exec_cause(rc, t1 - t0, timeout, shell_rc, error, outer_timeout, kills, lost)
         st.result = {"done": True, "rc": rc, "output_b64": base64.b64encode(out).decode(), "secs": round(t1 - t0, 3),
                      "lost": self.lost, "cause": cause, "signal": sig, "signal_name": signal_name(sig) if sig else None,
