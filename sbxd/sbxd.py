@@ -13,7 +13,9 @@ API (every request carries `Authorization: Bearer <token>`; JSON unless noted):
   DELETE /v1/sandboxes?label=k=v            delete every sandbox carrying that label
   GET    /v1/sandboxes/<id>                 one sandbox (state, memory)
   DELETE /v1/sandboxes/<id>
-  POST   /v1/sandboxes/<id>/exec            {cmd, user, env, timeout, exec_id, wait} -> {done, rc, output_b64, secs}
+  POST   /v1/sandboxes/<id>/exec            {cmd, user, env, timeout, exec_id, wait} -> {done, rc, output_b64, secs, cause,
+                                             signal, cause_detail, mem_peak_bytes, cpu_secs}; 410 when lost, with
+                                             lost_cause and last_exec
   GET    /v1/sandboxes/<id>/exec/<exec_id>?wait=S   long-poll the same command
   PUT    /v1/sandboxes/<id>/file?path=P&user=U      body = file bytes
   GET    /v1/sandboxes/<id>/file?path=P             body = file bytes, 404 if unreadable
@@ -42,6 +44,8 @@ runsc processes' anonymous RSS, and the job cgroup's non-file memory) plus a res
 allocation.
 An exec is `runsc exec` of `timeout -s TERM -k 10s <t>s [env K=V..] [runuser -u <user> --] bash -c <reader>` with the
 command text on stdin (never in an argv, so a `pkill -f` in it cannot match its own shell); rc 124 = timed out.
+What ended it (`cause`) is named by elimination in exec_cause, from rc, the time it took, the shell's exit record and
+the memory limit's kills; a lost sandbox's reason by lost_cause_from.
 Python 3.9+, standard library only (3.11+ recommended, see SBX_PYTHON in main).
 """
 import argparse, base64, select, collections, hmac, http.server, json, os, re, shutil, signal, socket, socketserver, \
@@ -51,6 +55,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import builder  # noqa: E402
 
 GB = 1 << 30
+CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
 OUTPUT_HEAD = 4 << 20
 OUTPUT_TAIL = 4 << 20
 KILL_GRACE = 10
@@ -61,9 +66,10 @@ TMP_PLACEHOLDER = ".sbx-keep"
 
 
 class ApiError(Exception):
-    def __init__(self, code, msg):
+    def __init__(self, code, msg, extra=None):
         Exception.__init__(self, msg)
         self.code = code
+        self.extra = extra or {}
 
 
 def now():
@@ -687,6 +693,110 @@ def cgroup_nonfile_bytes(cg):
 
 # ---------------------------------------------------------------- output capture
 
+# ---------------------------------------------------------------- what ended a command
+
+LAST_CMD_CHARS = 2000  # last_exec keeps a command's first and last 1,000 characters
+# the bash an exec runs (Sandbox.exec_argv): marker line, then the command text, from stdin; the EXIT trap writes the
+# exit record that take_exit_record takes out of the output
+EXEC_READER = ("read -r _sbx_m; _sbx_s=$(cat); exec </dev/null; set --; "
+               "trap \"printf '\\037%s:%d\\n' $_sbx_m \\$?\" EXIT; unset _sbx_m; "
+               'eval "unset _sbx_s; $_sbx_s"')
+
+
+def proc_tree_cpu_ticks(root):
+    """CPU time (clock ticks) of `root` and every descendant, found from /proc/<pid>/task/<tid>/children (the walk
+    narrow_cpus does): utime + stime of each, plus cutime + cstime (its reaped children), so a process that exits
+    moves its time to its parent instead of out of the sum. -> (ticks, number of processes); (0, 0) without a root."""
+    ticks, todo, seen = 0, [root] if root else [], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            f = open("/proc/%d/stat" % pid).read()
+            f = f[f.rindex(")") + 2:].split()
+            ticks += int(f[11]) + int(f[12]) + int(f[13]) + int(f[14])
+            for tid in os.listdir("/proc/%d/task" % pid):
+                todo.extend(int(c) for c in open("/proc/%d/task/%s/children" % (pid, tid)).read().split())
+        except (OSError, ValueError, IndexError):
+            pass
+    return ticks, len(seen)
+
+
+def take_exit_record(out, marker):
+    """The shell's exit record (see Sandbox.exec_argv): every "<0x1f><marker>:<status><newline>" taken out of the output.
+    -> (output without them, the last status or None when the shell wrote none)."""
+    pat = re.compile(b"\x1f" + re.escape(marker.encode()) + b":(-?[0-9]+)\n?")
+    found = pat.findall(out)
+    return (pat.sub(b"", out), int(found[-1])) if found else (out, None)
+
+
+def signal_name(n):
+    try:
+        return signal.Signals(n).name
+    except (ValueError, TypeError):
+        return None
+
+
+def exec_cause(rc, secs, timeout, shell_rc, error=None, outer_timeout=False, kills=(), lost=None):
+    """What ended a command, by elimination from what the daemon knows. -> (cause, signal number or None, detail).
+    rc: runsc exec's status (negative: runsc exec itself died of that host signal); secs: the daemon's wall time;
+    shell_rc: the status the command's bash wrote in its exit record, None if it wrote none; error: the daemon's own
+    failure; outer_timeout: the daemon's wait ran out and it killed runsc exec; kills: memory-limit kills of this
+    sandbox in the command's window; lost: (lost_cause, signal, detail) when the sandbox was lost during the command.
+      platform           the daemon failed, runsc exec failed to run the command (status 128 without an exit record) or
+                         died of a host signal, or the sandbox was lost for a platform reason
+      timeout            the daemon's wait expired, or `timeout` fired: status 124 (TERM) or 137 (KILL after the
+                         grace) with at least `timeout` seconds gone; `timeout` cannot fire earlier
+      oom                the memory limit killed a process of this sandbox while the command ran, whatever the status
+      killed_in_sandbox  status 128+n while the shell wrote no exit record, or one that differs: the shell, or the
+                         `timeout` / `runuser` around it, died of signal n, and neither `timeout`, the memory limit nor
+                         the daemon sent it, so a process in the sandbox did
+      exited             anything else: the command finished on its own, with any status"""
+    if error:
+        return "platform", None, "exec failed in the daemon: %s" % error
+    if lost:
+        return lost
+    if outer_timeout:
+        return "timeout", None, "no status %d s past the timeout: the daemon killed runsc exec" % (KILL_GRACE + 20)
+    if rc is not None and rc < 0:
+        return "platform", None, "runsc exec died of host signal %s" % (signal_name(-rc) or -rc)
+    if rc in (124, 137) and secs >= timeout:
+        return "timeout", None, ("timeout sent TERM at %d s" % timeout if rc == 124 else
+                                 "timeout sent KILL %d s after TERM at %d s" % (KILL_GRACE, timeout))
+    if kills:
+        return "oom", None, "memory limit killed " + ", ".join(
+            "pid %s (%s)" % (k.get("pid"), k.get("comm") or "?") for k in kills)
+    if rc == 128 and shell_rc is None:
+        return "platform", None, "runsc exec failed to run the command"
+    if rc is not None and rc > 128 and shell_rc != rc:
+        sig = rc - 128
+        who = "the shell" if shell_rc is None else "the wrapper around the shell (the shell itself exited %d)" % shell_rc
+        return "killed_in_sandbox", sig, "%s died of signal %d (%s), sent from inside the sandbox" % (
+            who, sig, signal_name(sig) or "?")
+    return "exited", None, None
+
+
+def lost_cause_from(panic_text, boot_tail, kills):
+    """Why a sandbox's PID 1 is gone, from its runsc panic log, the tail of its runsc boot log (runsc writes
+    `application exiting with killed by signal N` there when the container's init dies of a signal) and the memory
+    limit's kills of it. -> (lost_cause, signal or None, detail)."""
+    if panic_text.strip():
+        return "platform", None, "runsc panicked: " + panic_text.strip().splitlines()[0][:300]
+    ms = re.findall(r"application exiting with (.+)", boot_tail)
+    if not ms:
+        return "platform", None, "the sandbox process ended with no record of its init's exit (host kill, node failure, crash)"
+    m = re.match(r"killed by signal (\d+)", ms[-1])
+    if not m:
+        return "platform", None, "init ended: " + ms[-1].strip()[:200]
+    sig = int(m.group(1))
+    if any(str(k.get("pid")) == "1" for k in kills):
+        return "oom", sig, "the memory limit killed PID 1"
+    return "killed_in_sandbox", sig, "PID 1 died of signal %d (%s), sent from inside the sandbox" % (
+        sig, signal_name(sig) or "?")
+
+
 class Capture:
     """Head and tail of a byte stream: the whole thing up to HEAD+TAIL bytes, else head, one marker line, tail."""
 
@@ -804,10 +914,15 @@ class Sandbox:
         self.running_execs = 0
         self.last_active = now()
         self.lost = None
+        self.lost_why = None  # (lost_cause, signal, detail), set with self.lost (mark_lost)
+        # the commands started last (newest at the end), and the one a lost sandbox's record names (mark_lost)
+        self.exec_hist = collections.deque(maxlen=8)
+        self.last_exec = None
         self.deleted = False
         self.sentry_pid = None
         self.memfd = None
         self.mem_bytes = 0
+        self.mem_anon = 0  # the runsc processes' anonymous RSS at the sampler's last pass
         self.mem_peak = 0
         self.mem_integral = 0.0
         self.mem_t0 = None
@@ -839,6 +954,11 @@ class Sandbox:
         # every sandbox's runsc run writes Go panics and runtime messages to its own file (kept by copy_traces.sh), so a
         # sandbox that dies says why without full debug logs
         panic = ["--panic-log=" + os.path.join(self.d, "runsc-panic.log")] if a and a[0] == "run" else []
+        # the sentry's info-level log (runsc-boot.log, no --debug): its last lines say how the container's init ended
+        # ("application exiting with killed by signal 9"), which is how a lost sandbox gets its lost_cause. It also
+        # has one EXEC line (the argv: timeout, env K=V, runuser, bash; never the command text) per command.
+        if a and a[0] in ("run", "restore") and not debug:
+            debug = ["--debug-log=" + os.path.join(self.d, "runsc-%COMMAND%.log")]
         return [SRV.runsc] + rootless + debug + panic + ["--ignore-cgroups"] + net + [
                 "--overlay2=root:dir=%s,size=%dg" % (os.path.join(self.d, "upper"), int(m["disk_gb"])),
                 "--root=" + self.state_dir] + list(a)
@@ -924,6 +1044,8 @@ class Sandbox:
                 "cpu": m["cpu"], "memory_gb": m["memory"], "disk_gb": m["disk_gb"], "cpus": m.get("cpus"),
                 "created": m["created"], "last_active": self.last_active, "workdir": m["workdir"],
                 "lost": self.lost, "stopped": bool(m.get("stopped")), "running_execs": self.running_execs,
+                "lost_cause": self.lost_why[0] if self.lost_why else None,
+                "last_exec": self.last_exec if self.lost else None,
                 "oom_kills": self.oom_kills,
                 "hard_kills": self.hard_kills,
                 "mem_enforced_bytes": self.mem_enforced, "mem_enforced_peak_bytes": self.mem_enforced_peak,
@@ -1245,10 +1367,47 @@ class Sandbox:
         except Exception:
             return False
 
+    def mark_lost(self, reason):
+        """The sandbox's processes are gone: record why (lost_cause_from) beside the reason, once, and which command
+        ran last before it went: the newest started one that ran (one runsc exec could not even start, status 128
+        with no exit record, came after the loss and is passed over)."""
+        if self.lost:
+            return
+        self.last_exec = next((r for r in reversed(self.exec_hist) if not r.get("never_ran")), None)
+        try:
+            panic = open(os.path.join(self.d, "runsc-panic.log"), errors="replace").read(4096)
+        except OSError:
+            panic = ""
+        boot = ""
+        try:
+            with open(os.path.join(self.d, "runsc-boot.log"), "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+                boot = f.read().decode("utf-8", "replace")
+        except OSError:
+            pass
+        self.lost_why = lost_cause_from(panic, boot, SRV.enf_kills_of(self.id))
+        self.lost = reason
+        LOG("sandbox_lost", id=self.id, lost_cause=self.lost_why[0], signal=self.lost_why[1], detail=self.lost_why[2],
+            last_exec=self.last_exec and self.last_exec["exec_id"])
+
+    def lost_error(self, msg=None):
+        """The 410 for a lost sandbox: its reason, lost_cause (with signal and detail) and last_exec."""
+        why = self.lost_why or ("platform", None, None)
+        return ApiError(410, msg or "sandbox %s lost: %s" % (self.id, self.lost),
+                        {"lost": self.lost, "lost_cause": why[0], "lost_signal": why[1],
+                         "lost_signal_name": signal_name(why[1]) if why[1] else None, "lost_detail": why[2],
+                         "last_exec": self.last_exec})
+
     # exec -----------------------------------------------------------
     def exec_argv(self, user, env, timeout, cwd=None):
+        """runsc exec of `timeout -s TERM -k 10s <t>s [env K=V..] [runuser -u <user> --] bash -c <reader>`. The reader
+        takes an exit-record marker (first line) and then the command text from stdin, and sets an EXIT trap that
+        writes "<0x1f><marker>:<status><newline>" to stdout; the daemon takes that line out of the output (it never
+        reaches the caller). bash runs the trap on exit and on death by a catchable signal (with $? then the last
+        command's status, not 128+n) and cannot run it on SIGKILL, so a status of 128+n with no record, or with a
+        record that differs, means the shell or a wrapper around it died of signal n (exec_cause)."""
         m = self.meta
-        inner = ["bash", "-c", '_sbx_s=$(cat); exec </dev/null; set --; eval "unset _sbx_s; $_sbx_s"']
+        inner = ["bash", "-c", EXEC_READER]
         if user and user != "root":
             pre = ["runuser", "-u", user]
             if env:
@@ -1280,7 +1439,16 @@ class Sandbox:
 
     def _run_exec(self, st, cmd, user, env, timeout):
         t0 = now()
-        rc, out = None, b""
+        rc, out, shell_rc, error, outer_timeout, lost = None, b"", None, None, False, None
+        marker = "sbx-exit-" + uuid.uuid4().hex[:16]
+        half = LAST_CMD_CHARS // 2
+        text = cmd if len(cmd) <= LAST_CMD_CHARS else (
+            cmd[:half] + "\n...[%d characters]...\n" % (len(cmd) - LAST_CMD_CHARS) + cmd[-half:])
+        rec = {"exec_id": st.exec_id, "started": round(t0, 3), "user": user, "timeout": timeout, "cmd": text,
+               "cmd_chars": len(cmd)}
+        self.exec_hist.append(rec)
+        SRV.enf_open(self.id, st.exec_id, t0)
+        cpu0 = proc_tree_cpu_ticks(self.sentry_pid)[0] if self.sentry_pid else None
         try:
             argv = self.exec_argv(user, env, timeout)
             p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1289,7 +1457,7 @@ class Sandbox:
             reader = threading.Thread(target=pump, args=(p.stdout, cap, done, rlock), daemon=True)
             reader.start()
             try:
-                p.stdin.write(cmd.encode("utf-8", "surrogateescape"))
+                p.stdin.write(marker.encode() + b"\n" + cmd.encode("utf-8", "surrogateescape"))
                 p.stdin.close()
             except (BrokenPipeError, OSError):
                 pass
@@ -1301,21 +1469,31 @@ class Sandbox:
                 except ProcessLookupError:
                     pass
                 p.wait()
-                rc = 124
+                rc, outer_timeout = 124, True
             drain(p.stdout, cap, rlock)  # what the command wrote is in the pipe now; no wait for EOF (see drain)
             done.set()
-            out = cap.value()
+            out, shell_rc = take_exit_record(cap.value(), marker)
+            if rc == 128 and shell_rc is None:
+                rec["never_ran"] = True
             if rc not in (0, 124) and not out:  # a failure that says nothing: keep what the daemon saw of it
                 LOG("exec_silent_fail", id=self.id, rc=rc, secs=round(now() - t0, 3), alive=self.alive())
             if rc not in (0, 124) and not self.alive():
-                self.lost = "sandbox process gone (exec rc=%s): %s" % (rc, out[-300:].decode("utf-8", "replace"))
-                LOG("sandbox_lost", id=self.id, rc=rc)
+                self.mark_lost("sandbox process gone (exec rc=%s): %s" % (rc, out[-300:].decode("utf-8", "replace")))
+                lost = self.lost_why
         except Exception as e:
             out = ("[sbx: exec failed in the daemon: %r]" % e).encode()
-            rc = 255
+            rc, error = 255, repr(e)[:300]
             LOG("exec_error", id=self.id, error=traceback.format_exc()[-600:])
-        st.result = {"done": True, "rc": rc, "output_b64": base64.b64encode(out).decode(), "secs": round(now() - t0, 3),
-                     "lost": self.lost}
+        t1 = now()
+        kills = SRV.enf_kills_between(self.id, t0, t1)
+        peak = SRV.enf_close(self.id, st.exec_id)
+        cpu1 = proc_tree_cpu_ticks(self.sentry_pid)[0] if self.sentry_pid and cpu0 is not None else None
+        cause, sig, detail = exec_cause(rc, t1 - t0, timeout, shell_rc, error, outer_timeout, kills, lost)
+        st.result = {"done": True, "rc": rc, "output_b64": base64.b64encode(out).decode(), "secs": round(t1 - t0, 3),
+                     "lost": self.lost, "cause": cause, "signal": sig, "signal_name": signal_name(sig) if sig else None,
+                     "cause_detail": detail, "mem_peak_bytes": peak,
+                     "cpu_secs": round((cpu1 - cpu0) / CLK_TCK, 3) if cpu1 is not None else None}
+        rec.update(rc=rc, cause=cause)
         with self.lock:
             self.running_execs -= 1
         self.last_active = now()
@@ -1330,8 +1508,8 @@ class Sandbox:
         r = builder.run(argv, timeout=300, input=data)
         if r["rc"] != 0:
             if not self.alive():
-                self.lost = "sandbox process gone during write_file"
-                raise ApiError(410, self.lost)
+                self.mark_lost("sandbox process gone during write_file")
+                raise self.lost_error()
             raise ApiError(500, "write_file failed rc=%s: %s" % (r["rc"], r["out"][-800:]))
 
     def get_file(self, path):
@@ -1345,8 +1523,8 @@ class Sandbox:
             raise ApiError(504, "read_file timed out")
         if p.returncode != 0:
             if not self.alive():
-                self.lost = "sandbox process gone during read_file"
-                raise ApiError(410, self.lost)
+                self.mark_lost("sandbox process gone during read_file")
+                raise self.lost_error()
             raise ApiError(404, "cannot read %s" % path)
         return data
 
@@ -1379,14 +1557,14 @@ class Sandbox:
         if panicked or self.lost:
             dst = os.path.join(SRV.job_dir, "ended", self.id)
             os.makedirs(dst, exist_ok=True)
-            for f in ("runsc-panic.log", "runsc-run.out", "meta.json", "netproxy.err", "holder.out"):
+            for f in ("runsc-panic.log", "runsc-run.out", "meta.json", "netproxy.err", "holder.out", "runsc-boot.log"):
                 try:
                     shutil.copy2(os.path.join(self.d, f), dst)
                 except OSError:
                     pass
             if self.lost:
                 with open(os.path.join(dst, "lost.txt"), "w") as fh:
-                    fh.write(str(self.lost) + "\n")
+                    fh.write(str(self.lost) + "\n" + json.dumps(self.lost_error().extra) + "\n")
         rmtree(self.d)
 
 
@@ -1719,6 +1897,11 @@ class Server:
         self.warming = None    # prebuild progress while it runs: creates are refused (503) until it is done
         self.prebuilt = None
         self.draining = False  # SIGTERM: no new creates or commands; running commands get time to finish
+        # the enforcer's channel (run_enforcer, enf_*): its process, the open command windows (sandbox, exec id) ->
+        # start, their memory peaks, and the memory limit's kills per sandbox
+        self.enf, self.enf_lock, self.enf_inbuf = None, threading.Lock(), b""
+        self.enf_windows, self.enf_peaks = {}, {}
+        self.enf_kills = collections.defaultdict(lambda: collections.deque(maxlen=64))
 
     def _spec_template(self):
         d = os.path.join(self.job_dir, "spec-template")
@@ -1886,6 +2069,8 @@ class Server:
         if sb is None:
             return False
         sb.destroy()
+        with self.enf_lock:
+            self.enf_kills.pop(sid, None)
         self.unpin(sb.meta.get("cpus"))
         self.images.mark(sb.meta["image_key"], sid, False)
         rec = dict(sb.describe(), deleted=now(), reason=reason, life_secs=round(now() - sb.meta["created"], 1))
@@ -1933,7 +2118,7 @@ class Server:
         if sb is None:
             raise ApiError(404, "sandbox %s not found" % sid)
         if sb.lost:
-            raise ApiError(410, "sandbox %s lost: %s" % (sid, sb.lost))
+            raise sb.lost_error()
         sb.last_active = now()
         return sb
 
@@ -1986,29 +2171,22 @@ class Server:
                 pass
 
     def write_samples(self, t):
-        """Every 30 s, per live sandbox, one line in <job dir>/samples.jsonl: its charged memory (as the sampler
-        measures it) and the CPU seconds so far of its sentry and descendants (the systrap stubs run the
-        application; the same walk as narrow_cpus). Kept with the job's other traces (copy_traces.sh)."""
-        hz = float(os.sysconf("SC_CLK_TCK"))
+        """Per live sandbox, one line in <job dir>/samples.jsonl: its charged memory (the memory files read now plus
+        the runsc processes' anonymous RSS from the sampler's last pass) and the CPU seconds so far of its sentry and
+        descendants (the systrap stubs run the application; proc_tree_cpu_ticks). Kept with the job's other traces
+        (copy_traces.sh)."""
         lines = []
         for sb in list(self.sandboxes.values()):
-            ticks, todo, seen = 0, [sb.sentry_pid] if sb.sentry_pid else [], set()
-            while todo:
-                pid = todo.pop()
-                if pid in seen:
-                    continue
-                seen.add(pid)
+            ticks, nprocs = proc_tree_cpu_ticks(sb.sentry_pid)
+            mem = sb.mem_bytes
+            if sb.memfd:
                 try:
-                    f = open("/proc/%d/stat" % pid).read()
-                    f = f[f.rindex(")") + 2:].split()
-                    ticks += int(f[11]) + int(f[12])
-                    for tid in os.listdir("/proc/%d/task" % pid):
-                        todo.extend(int(c) for c in open("/proc/%d/task/%s/children" % (pid, tid)).read().split())
-                except (OSError, ValueError, IndexError):
+                    mem = sum(os.stat(f).st_blocks * 512 for f in sb.memfd) + sb.mem_anon
+                except OSError:
                     pass
             sb.read_enforce_state()
-            lines.append(json.dumps({"t": round(t, 1), "id": sb.id, "mem_bytes": sb.mem_bytes,
-                                     "cpu_secs": round(ticks / hz, 2), "procs": len(seen),
+            lines.append(json.dumps({"t": round(t, 1), "id": sb.id, "mem_bytes": mem,
+                                     "cpu_secs": round(ticks / CLK_TCK, 2), "procs": nprocs,
                                      "oom_kills": sb.oom_kills}))
         if lines:
             try:
@@ -2016,6 +2194,16 @@ class Server:
                     f.write("\n".join(lines) + "\n")
             except OSError:
                 pass
+
+    def samples_loop(self):
+        """write_samples every --samples-sec (host-side reads only)."""
+        while True:
+            t = now()
+            try:
+                self.write_samples(t)
+            except Exception:
+                LOG("samples_error", error=traceback.format_exc()[-600:])
+            time.sleep(max(0.05, self.a.samples_sec - (now() - t)))
 
     def sampler(self):
         """Every few seconds: each sandbox's charged memory = committed bytes of its sentry memory files (st_blocks of
@@ -2044,7 +2232,7 @@ class Server:
                     anon = sum(rss_anon_kb(pid) for pid, _ in procs) * 1024 + \
                         sum(rss_anon_kb(pid) for pid in sb.helper_pids() if pid in cmd) * 1024
                     b = memfd + anon
-                    sb.mem_bytes = b
+                    sb.mem_bytes, sb.mem_anon = b, anon
                     sb.mem_peak = max(sb.mem_peak, b)
                     if sb.mem_last_t is not None:
                         sb.mem_integral += b * (t - sb.mem_last_t)
@@ -2053,9 +2241,6 @@ class Server:
                     sb.mem_last_t = t
                     total += b
                 self.charged_total = total
-                if t - getattr(self, "_t_samples", 0) >= 30:
-                    self._t_samples = t
-                    self.write_samples(t)
                 self.cg_bytes = cgroup_nonfile_bytes(self.cg)
             except Exception:
                 LOG("sampler_error", error=traceback.format_exc()[-600:])
@@ -2072,10 +2257,107 @@ class Server:
             t0 = now()
             with open(os.path.join(self.job_dir, "memenforce.err"), "ab") as err:
                 p = subprocess.Popen([sys.executable, "-I", script, "--job-dir", self.job_dir, "--log", log] + args,
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
-            rc = p.wait()
-            LOG("enforcer_exit", rc=rc, secs=round(now() - t0, 1))
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+            for f in (p.stdin, p.stdout):
+                os.set_blocking(f.fileno(), False)
+            with self.enf_lock:
+                self.enf, self.enf_inbuf = p, b""
+                opens = list(self.enf_windows.items())
+            for (sid, eid), t in opens:  # a restarted enforcer learns the commands already running
+                self.enf_send({"op": "open", "id": sid, "exec": eid, "t": t})
+            poller = select.poll()
+            poller.register(p.stdout.fileno(), select.POLLIN | select.POLLHUP | select.POLLERR)
+            while p.poll() is None:
+                poller.poll(1000)
+                self.enf_poll()
+            with self.enf_lock:
+                self.enf = None
+                for ks in self.enf_kills.values():  # kills it had in flight will never be reported
+                    for k in ks:
+                        k["done"] = True
+            LOG("enforcer_exit", rc=p.returncode, secs=round(now() - t0, 1))
             time.sleep(2)
+
+    # the enforcer's channel (memenforce.py's docstring): command windows out, peaks and kills in
+    def enf_send(self, obj):
+        p = self.enf
+        if p is None:
+            return
+        try:
+            os.write(p.stdin.fileno(), (json.dumps(obj) + "\n").encode())  # < PIPE_BUF: whole or not at all
+        except BlockingIOError:
+            self.counters["enforcer_channel_full"] += 1
+        except (OSError, ValueError):
+            pass
+
+    def enf_poll(self):
+        """Read what the enforcer sent since the last call (non-blocking), from any thread."""
+        with self.enf_lock:
+            p = self.enf
+            if p is None:
+                return
+            while True:
+                try:
+                    b = os.read(p.stdout.fileno(), 65536)
+                except (BlockingIOError, OSError, ValueError):
+                    break
+                if not b:
+                    break
+                self.enf_inbuf += b
+            *lines, self.enf_inbuf = self.enf_inbuf.split(b"\n")
+            for ln in lines:
+                try:
+                    m = json.loads(ln)
+                except ValueError:
+                    continue
+                ev, sid = m.get("ev"), m.get("id")
+                if ev == "peak":
+                    k = (sid, m.get("exec"))
+                    if k in self.enf_windows:
+                        self.enf_peaks[k] = max(self.enf_peaks.get(k) or 0, m.get("bytes") or 0)
+                elif ev == "killing":
+                    self.enf_kills[sid].append({"t0": m["t0"], "kind": m.get("kind"), "done": False})
+                elif ev in ("kill", "kill_none"):
+                    for k in self.enf_kills[sid]:
+                        if k["t0"] == m["t0"] and k["kind"] == m.get("kind") and not k["done"]:
+                            k.update(done=True, t=m.get("t"), pid=m.get("pid"), comm=m.get("comm"))
+                            break
+            for sid in [s for s in self.enf_kills if s not in self.sandboxes and not self.enf_kills[s]]:
+                self.enf_kills.pop(sid)
+
+    def enf_open(self, sid, eid, t):
+        with self.enf_lock:
+            self.enf_windows[(sid, eid)] = t
+        self.enf_send({"op": "open", "id": sid, "exec": eid, "t": t})
+
+    def enf_close(self, sid, eid):
+        """-> the command's memory peak (bytes) as the enforcer read it, None if it read none."""
+        self.enf_poll()
+        with self.enf_lock:
+            self.enf_windows.pop((sid, eid), None)
+            peak = self.enf_peaks.pop((sid, eid), None)
+        self.enf_send({"op": "close", "id": sid, "exec": eid})
+        return peak
+
+    def enf_kills_of(self, sid):
+        """The memory limit's kills of this sandbox that landed (dicts: t0 decided, t landed, pid, comm, kind)."""
+        self.enf_poll()
+        with self.enf_lock:
+            return [dict(k) for k in self.enf_kills.get(sid, ()) if k["done"] and k.get("pid") is not None]
+
+    def enf_kills_between(self, sid, t0, t1, wait_max=35.0):
+        """The kills of this sandbox in [t0, t1]. A kill decided before t1 whose result has not come back yet is waited
+        for (its victim may be what ended the command; the enforcer's own runsc exec gives up at 30 s)."""
+        tw = now()
+        while True:
+            self.enf_poll()
+            with self.enf_lock:
+                ks = list(self.enf_kills.get(sid, ()))
+                pending = [k for k in ks if not k["done"] and k["t0"] <= t1]
+            if not pending or now() - tw > wait_max:
+                break
+            time.sleep(0.05)
+        return [dict(k) for k in ks if k["done"] and k.get("pid") is not None and k["t0"] <= t1 and k["t"] >= t0]
 
     def reaper(self):
         n = 0
@@ -2103,8 +2385,7 @@ class Server:
                     elif sb.lost and idle > 600:
                         reason = "lost"
                     elif n % 6 == 0 and sb.sentry_pid is None and not sb.alive():
-                        sb.lost = sb.lost or "sandbox process gone"
-                        LOG("sandbox_lost", id=sb.id)
+                        sb.mark_lost("sandbox process gone")
                     if reason:
                         self.delete(sb.id, reason)
                     elif n % 6 == 0:
@@ -2159,7 +2440,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, raw=res[0], ctype=res[1])
             return self._send(200, res)
         except ApiError as e:
-            return self._send(e.code, {"error": str(e)})
+            return self._send(e.code, dict(e.extra, error=str(e)))
         except Exception as e:
             LOG("http_error", path=self.path, error=traceback.format_exc()[-800:])
             return self._send(500, {"error": repr(e)})
@@ -2189,7 +2470,7 @@ def wait_exec(sb, st, wait):
     if st.ev.is_set():
         st.fetched_at = now()
         if st.result.get("lost"):
-            raise ApiError(410, "sandbox %s lost: %s" % (sb.id, st.result["lost"]))
+            raise sb.lost_error()
         return dict(st.result, exec_id=st.exec_id)
     return {"done": False, "exec_id": st.exec_id}
 
@@ -2298,6 +2579,8 @@ def main():
     ap.add_argument("--stopped-ttl", type=float, default=86400,
                     help="seconds a stopped sandbox (and its checkpoint on disk) is kept before it is deleted")
     ap.add_argument("--sample-sec", type=float, default=3)
+    ap.add_argument("--samples-sec", type=float, default=1,
+                    help="interval of <job dir>/samples.jsonl: memory and CPU seconds per live sandbox")
     ap.add_argument("--mem-limit", default="on", choices=("on", "off"),
                     help="on: a sandbox past its declared memory gets its largest process SIGKILLed (memenforce.py)")
     ap.add_argument("--mem-limit-factor", type=float, default=1.0,
@@ -2354,6 +2637,7 @@ def main():
     SRV.images.publish_inuse()
     threading.Thread(target=SRV.images.enforce_cap, daemon=True).start()
     threading.Thread(target=SRV.sampler, daemon=True).start()
+    threading.Thread(target=SRV.samples_loop, daemon=True).start()
     threading.Thread(target=SRV.reaper, daemon=True).start()
     threading.Thread(target=SRV.run_enforcer, daemon=True).start()
     threading.Thread(target=SRV.images.publisher, daemon=True).start()

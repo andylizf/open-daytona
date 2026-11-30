@@ -15,7 +15,9 @@ docs/api.md):
                               all full -> 503.
                               A `request_id` is sticky to the node it was first sent to, so a retried create returns
                               the same sandbox.
-  /v1/sandboxes/<id>/...      forwarded to the node named by the id's prefix (j<job>); unknown node -> 410.
+  /v1/sandboxes/<id>/...      forwarded to the node named by the id's prefix (j<job>), results as the node gave them
+                              (an exec's `cause` included); unknown node -> 410 with lost_cause "platform"; a node
+                              that does not answer -> retryable 503 with cause "platform".
   GET  /v1/sandboxes, DELETE /v1/sandboxes?label=k=v   fanned out to every live node.
   GET  /v1/health             the nodes, their capacity and totals, and the admission queue.
 
@@ -223,8 +225,10 @@ class Gateway:
     def forward(self, key, method, path, body, timeout, ctype=None):
         with self.lock:
             n = self.nodes.get(key)
-        if n is None:
-            return 410, "application/json", json.dumps({"error": "sandbox node %s is gone" % key}).encode()
+        if n is None:  # the node stopped answering (pilot ended, node died): a platform loss of all its sandboxes
+            msg = "sandbox node %s is gone" % key
+            return 410, "application/json", json.dumps({"error": msg, "lost": msg, "lost_cause": "platform",
+                                                        "last_exec": None}).encode()
         h = self.auth_headers({"Content-Type": ctype} if ctype else None)
         try:
             out = self.pool.request(n["addr"], method, path, body, h, timeout)
@@ -234,7 +238,7 @@ class Gateway:
         except Exception as e:  # slow or briefly unreachable: the client retries (requests are idempotent)
             self.counters["node_unreachable"] += 1
             return 503, "application/json", json.dumps({"error": "node %s slow or unreachable: %r" % (key, e),
-                                                         "retryable": True}).encode()
+                                                         "retryable": True, "cause": "platform"}).encode()
 
     def _count(self, method, path, data):
         """Keep admission's running count in step with deletes, stops and starts that went through."""

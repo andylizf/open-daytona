@@ -4,15 +4,24 @@ docs/api.md). Python 3.9+. examples/rl_adapter.py wraps it for an asyncio RL har
     c = Client()                                  # SBX_URL and SBX_TOKEN / SBX_TOKEN_FILE
     sb = c.create(image="ubuntu:22.04", cpu=1, memory=2, disk_gb=10, labels={"run": "x"})
     rc, out = c.exec(sb["id"], "echo hi", user="root", timeout=30)
+    r = c.exec_result(sb["id"], "make test", timeout=600)    # r["rc"], r["output"], r["cause"], r["cpu_secs"], ...
     c.put(sb["id"], "/tmp/f", b"data"); c.get(sb["id"], "/tmp/f"); c.delete(sb["id"])
 """
 import base64, http.client, json, os, time, urllib.parse, uuid
 
 
 class ApiError(Exception):
+    """status, and `body`: the JSON error body as a dict ({} if it was not JSON). A 410 for a lost sandbox carries
+    lost, lost_cause, lost_signal, lost_detail and last_exec there (docs/api.md)."""
     def __init__(self, status, body):
         Exception.__init__(self, "HTTP %s: %s" % (status, body[:500]))
         self.status = status
+        try:
+            self.body = json.loads(body)
+            if not isinstance(self.body, dict):
+                self.body = {}
+        except ValueError:
+            self.body = {}
 
 
 class Client:
@@ -56,11 +65,18 @@ class Client:
                 time.sleep(min(30, 2 + i * 2))
 
     def exec(self, sid, cmd, user="root", env=None, timeout=120, slow_grace=600):
-        """-> (rc, merged output str); rc 124 = timed out. Long-polls until the command is done.
+        """-> (rc, merged output str); rc 124 = timed out. exec_result() also returns what ended the command."""
+        r = self.exec_result(sid, cmd, user=user, env=env, timeout=timeout, slow_grace=slow_grace)
+        return r["rc"], r["output"]
+
+    def exec_result(self, sid, cmd, user="root", env=None, timeout=120, slow_grace=600):
+        """-> the exec result dict with `output` (decoded str) beside rc, secs, cause (exited, timeout, oom,
+        killed_in_sandbox, platform), signal, cause_detail, mem_peak_bytes, cpu_secs (docs/api.md). Long-polls until
+        the command is done.
 
         The exec_id makes the call idempotent, so a retryable failure (502/503: a slow node, a daemon restarting, a
         dropped connection) is retried with the same id for up to `slow_grace` seconds and never runs the command
-        twice; 404/410 (sandbox or its node gone) raise at once."""
+        twice; 404/410 (sandbox or its node gone) raise at once (ApiError.body has lost_cause and last_exec)."""
         eid = uuid.uuid4().hex
         body = {"cmd": cmd, "user": user, "env": env, "timeout": timeout, "exec_id": eid, "wait": 25}
         first_fail, r = None, None
@@ -79,7 +95,9 @@ class Client:
                     raise
                 time.sleep(2)
                 r = None
-        return r["rc"], base64.b64decode(r["output_b64"]).decode("utf-8", "replace")
+        out = dict(r, output=base64.b64decode(r["output_b64"]).decode("utf-8", "replace"))
+        out.pop("output_b64")
+        return out
 
     def put(self, sid, path, data, user="root"):
         q = urllib.parse.urlencode({"path": path, "user": user})

@@ -22,9 +22,21 @@ Input: <job dir>/sbx/<id>/enforce.json, written by sbxd when a sandbox starts or
 Output: <id>/enforce_state.json (mem_enforced_bytes, mem_enforced_peak_bytes, oom_kills, hard_kills), rewritten when
 it changes (at most once a second), which sbxd reads for its records; events as JSON lines in --log.
 Control: <job dir>/mem_limit, "off" or a factor (read every 5 s).
+
+Channel to sbxd, for each command's `cause`, `mem_peak_bytes` and the lost-sandbox record (JSON lines; both ends
+non-blocking, so neither process ever waits on the other):
+  stdin  {"op": "open", "id", "exec", "t"}   a command started at t: report its sandbox's peak from then on
+         {"op": "close", "id", "exec"}       it ended
+  stdout {"ev": "peak", "id", "exec", "bytes"}                         a command's window peak rose (latest value)
+         {"ev": "killing", "id", "t0", "kind"}                         a kill was decided (kind oom or hard), sent
+                                                                        before the kill is made
+         {"ev": "kill", "id", "t0", "t", "pid", "comm", "kind"}        it landed (pid as the sandbox numbers it)
+         {"ev": "kill_none", "id", "t0", "t", "kind"}                  it found nothing to kill
+The window peak is the largest charged reading (the same 50 ms readings the limit compares) from the command's start;
+a window opened late is backfilled from the readings of the last 2 s.
 usage: memenforce.py --job-dir D --log F [--factor 1.0] [--rest-charge-mb 36] [--off]
 """
-import argparse, json, os, subprocess, threading, time, traceback
+import argparse, collections, fcntl, json, os, subprocess, threading, time, traceback
 
 POLL_SEC = 0.05
 HARD_FACTOR, HARD_EXTRA = 1.5, 1 << 30
@@ -58,6 +70,76 @@ def LOG(ev, **kw):
         f.write(line + "\n")
 
 
+class Channel:
+    """The JSON-lines channel to sbxd (see the module docstring). Writes never block: a line the pipe cannot take now
+    stays queued (peaks coalesced to their latest value) and goes out on the next flush, so a slow daemon can never
+    stall a kill."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.events, self.peaks, self.buf, self.inbuf = [], {}, b"", b""
+        self.ok = True
+        for fd in (0, 1):
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+            except OSError:
+                self.ok = False
+
+    def send(self, obj):
+        with self.lock:
+            self.events.append(obj)
+        self.flush()
+
+    def peak(self, sid, eid, b):
+        with self.lock:
+            self.peaks[(sid, eid)] = b
+
+    def flush(self):
+        if not self.ok:
+            return
+        with self.lock:
+            if self.events or self.peaks:
+                lines = [json.dumps(e) for e in self.events] + [
+                    json.dumps({"ev": "peak", "id": s, "exec": e, "bytes": b}) for (s, e), b in self.peaks.items()]
+                self.buf += ("\n".join(lines) + "\n").encode()
+                self.events, self.peaks = [], {}
+            while self.buf:
+                try:
+                    n = os.write(1, self.buf)
+                except BlockingIOError:
+                    return
+                except OSError:  # sbxd gone: the parent check ends this process
+                    self.ok, self.buf = False, b""
+                    return
+                self.buf = self.buf[n:]
+
+    def read(self):
+        """Lines sbxd sent since the last call."""
+        if not self.ok:
+            return []
+        out = []
+        while True:
+            try:
+                b = os.read(0, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not b:
+                break
+            self.inbuf += b
+        *lines, self.inbuf = self.inbuf.split(b"\n")
+        for ln in lines:
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass
+        return out
+
+
+CH = Channel()
+WINDOWS = collections.defaultdict(dict)  # sandbox id -> {exec id: [start time, peak bytes]}
+
+
 def proc_cmdlines():
     out = {}
     for d in os.listdir("/proc"):
@@ -80,6 +162,7 @@ class Sb:
         self.wait = None  # (time, charged bytes, victim RSS) of the last kill, until its memory is released
         self.last_hard = 0.0
         self.written = None
+        self.recent = collections.deque(maxlen=int(2 / POLL_SEC))  # (time, charged bytes): backfill for windows
         st = self.read_state()
         if st:  # a restarted enforcer keeps the counts
             self.peak, self.oom_kills = st.get("mem_enforced_peak_bytes", 0), st.get("oom_kills", 0)
@@ -106,11 +189,15 @@ class Sb:
             pass
 
     def runsc(self, *args, timeout=30):
-        return subprocess.run(self.spec["runsc"] + list(args), capture_output=True, text=True, timeout=timeout)
+        # stdin is the channel from sbxd: never handed to runsc
+        return subprocess.run(self.spec["runsc"] + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=timeout)
 
     def oom_kill(self, used, limit):
         victim = 0
         t0 = time.time()
+        CH.send({"ev": "killing", "id": self.id, "t0": t0, "kind": "oom"})
+        done = {"ev": "kill_none", "id": self.id, "t0": t0, "kind": "oom"}
         try:
             r = self.runsc("exec", "--cwd", "/", self.spec["cid"], "/bin/sh", "-c", OOM_KILL_SH, "oom",
                            str(limit // 1024))
@@ -119,6 +206,7 @@ class Sb:
                 self.oom_kills += 1
                 _, pid, rss_kb, comm = (line.split(None, 3) + ["", "", "", ""])[:4]
                 victim = int(rss_kb or 0) * 1024
+                done = {"ev": "kill", "id": self.id, "t0": t0, "pid": int(pid), "comm": comm, "kind": "oom"}
                 LOG("oom_kill", id=self.id, pid=pid, comm=comm, rss_mb=victim >> 20, used_mb=used >> 20,
                     limit_mb=limit >> 20, kill_secs=round(time.time() - t0, 3), peak_mb=self.peak >> 20)
             else:
@@ -127,12 +215,15 @@ class Sb:
         except Exception:
             LOG("oom_kill_error", id=self.id, error=traceback.format_exc()[-300:], kill_secs=round(time.time() - t0, 3))
         finally:
+            CH.send(dict(done, t=time.time()))
             self.wait = (time.time(), max(used, self.used), victim)
             self.busy = False
 
     def hard_kill(self, used, limit):
         """The busiest process from outside: `runsc ps` (host side, no exec in the sandbox), then runsc kill --pid."""
         t0 = time.time()
+        CH.send({"ev": "killing", "id": self.id, "t0": t0, "kind": "hard"})
+        done = {"ev": "kill_none", "id": self.id, "t0": t0, "kind": "hard"}
         try:
             ps = json.loads(self.runsc("ps", "--format", "json", self.spec["cid"], timeout=10).stdout or "[]")
             procs = [p for p in ps if int(p.get("PID", 0)) > 1]
@@ -141,10 +232,15 @@ class Sb:
             p = max(procs, key=lambda p: (_cpu_secs(p.get("Time", "")), int(p.get("PID", 0))))
             r = self.runsc("kill", "--pid", str(p["PID"]), self.spec["cid"], "KILL", timeout=10)
             self.hard_kills += 1
+            if r.returncode == 0:
+                done = {"ev": "kill", "id": self.id, "t0": t0, "pid": int(p["PID"]), "comm": str(p.get("Cmd", ""))[:60],
+                        "kind": "hard"}
             LOG("hard_kill", id=self.id, pid=p["PID"], cmd=str(p.get("Cmd", ""))[:60], cpu=p.get("Time"),
                 used_mb=used >> 20, limit_mb=limit >> 20, rc=r.returncode, secs=round(time.time() - t0, 3))
         except Exception:
             LOG("hard_kill_error", id=self.id, error=traceback.format_exc()[-300:])
+        finally:
+            CH.send(dict(done, t=time.time()))
 
 
 def _cpu_secs(t):
@@ -178,6 +274,15 @@ def main():
         if os.getppid() != ppid:  # sbxd is gone (stopped or reloaded): the next one starts its own enforcer
             LOG("exit", reason="parent gone")
             return
+        for m in CH.read():
+            if m.get("op") == "open":
+                s = sbs.get(m["id"])
+                back = max([u for tt, u in s.recent if tt >= m["t"] - POLL_SEC] or [0]) if s else 0
+                WINDOWS[m["id"]][m["exec"]] = [m["t"], back]
+                if back:
+                    CH.peak(m["id"], m["exec"], back)
+            elif m.get("op") == "close":
+                WINDOWS.get(m["id"], {}).pop(m["exec"], None)
         if t - t_ctl > 5:
             t_ctl = t
             try:
@@ -194,6 +299,13 @@ def main():
             for n in list(sbs):
                 if n not in names or not os.path.exists(os.path.join(SBX, n, "enforce.json")):
                     sbs.pop(n)
+            for n in list(WINDOWS):  # windows of sandboxes gone, and any whose close never arrived
+                if n not in names:
+                    WINDOWS.pop(n)
+                else:
+                    for e, w in list(WINDOWS[n].items()):
+                        if t - w[0] > 6 * 3600:
+                            WINDOWS[n].pop(e)
             new = []
             for n in names - set(sbs):
                 try:
@@ -223,6 +335,11 @@ def main():
                 s.memfd = None  # gone or restarted: located again at the next scan
                 continue
             s.used, s.peak = used, max(s.peak, used)
+            s.recent.append((t, used))
+            for e, w in WINDOWS.get(s.id, {}).items():
+                if used > w[1]:
+                    w[1] = used
+                    CH.peak(s.id, e, used)
             if off:
                 continue
             limit = int(float(s.spec["memory_gb"]) * GB * factor)
@@ -244,6 +361,7 @@ def main():
             t_write = time.time()
             for s in list(sbs.values()):
                 s.write_state()
+        CH.flush()
         passes.append(time.time() - t)
         if time.time() - t_stat > 60:
             ps = sorted(passes)

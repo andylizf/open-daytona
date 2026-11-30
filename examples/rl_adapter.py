@@ -5,7 +5,7 @@
 
     async with PoolSandbox({"image": "python:3.12-slim", "cpu": 2, "memory": 4, "disk_gb": 10},
                            labels={"run": "grpo-001"}) as sb:
-        rc, out = await sb.exec("python -V", timeout=30)          # rc 124: timed out; 137: killed at the memory limit
+        rc, out = await sb.exec("python -V", timeout=30)          # sb.last_result["cause"] says what ended it
         await sb.write_file("/app/solution.py", "print('hi')\n", user="agent")
         text = await sb.read_file("/app/solution.py")
 
@@ -50,7 +50,13 @@ async def _run(fn, *a, **kw):
 
 
 class SandboxGone(RuntimeError):
-    """The sandbox or its node is gone (HTTP 404/410): the rollout should be dropped, not retried in place."""
+    """The sandbox or its node is gone (HTTP 404/410): the rollout should be dropped, not retried in place.
+    lost_cause (killed_in_sandbox, oom, platform; None for a 404) and last_exec (the command started last: cmd,
+    exec_id, started) say whether the agent or the platform lost it."""
+    def __init__(self, msg, body=None):
+        RuntimeError.__init__(self, msg)
+        self.lost_cause = (body or {}).get("lost_cause")
+        self.last_exec = (body or {}).get("last_exec")
 
 
 class PoolSandbox:
@@ -61,6 +67,7 @@ class PoolSandbox:
         self.spec.setdefault("idle_ttl_sec", float(os.environ.get("SBX_IDLE_TTL_SEC", "900")))
         self.id: str | None = None
         self.info: dict = {}
+        self.last_result: dict = {}
         self._hb: asyncio.Task | None = None
 
     async def __aenter__(self) -> "PoolSandbox":
@@ -87,14 +94,17 @@ class PoolSandbox:
                 pass
 
     async def exec(self, cmd: str, *, user: str = "root", env: dict | None = None, timeout: int = 120) -> tuple[int, str]:
-        """-> (exit code, stdout and stderr merged). Output past 8 MiB comes back as head + marker + tail."""
+        """-> (exit code, stdout and stderr merged). Output past 8 MiB comes back as head + marker + tail.
+        The whole result (cause, signal, mem_peak_bytes, cpu_secs, ...) is kept in self.last_result."""
         try:
-            return await _run(_client().exec, self.id, cmd, user=user, env=env, timeout=timeout,
-                              slow_grace=float(os.environ.get("SBX_SLOW_GRACE_SEC", "600")))
+            r = await _run(_client().exec_result, self.id, cmd, user=user, env=env, timeout=timeout,
+                           slow_grace=float(os.environ.get("SBX_SLOW_GRACE_SEC", "600")))
         except ApiError as e:
             if e.status in (404, 410):
-                raise SandboxGone(str(e)) from e
+                raise SandboxGone(str(e), e.body) from e
             raise
+        self.last_result = r
+        return r["rc"], r["output"]
 
     async def write_file(self, path: str, content: str | bytes, *, user: str = "root") -> None:
         data = content.encode() if isinstance(content, str) else content

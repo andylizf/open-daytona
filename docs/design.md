@@ -113,6 +113,9 @@ kernel OOM killer:
 - After a kill it waits for the victim's memory to be released before judging again.
 - A sandbox past 1.5x its limit plus 1 GiB gets its busiest process killed from outside (`runsc kill`), to protect the
   node from a runaway allocator.
+- It reports each kill (decided, landed, pid, process name) and each running command's memory peak to the daemon over
+  its stdin/stdout, non-blocking at both ends. The daemon waits for a kill decided before a command ended to land
+  before it names the command's `cause` ([api.md](api.md#commands)).
 
 Because the limit is polled, a fast allocator can overshoot by about 8% before the kill lands. Page cache is not
 counted. Fork-heavy work takes more memory under gVisor than under Linux (26 forked workers: 4.5 GB against 1.6 GB),

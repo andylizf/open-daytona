@@ -65,7 +65,10 @@ open-daytona turns a cluster's CPU nodes into a sandbox service through three de
    `runsc`, runs as root of a user namespace of its own. It needs no setuid helper, and neither of the two things
    rootless Docker and Podman rely on an administrator for: a subuid range and a delegated cgroup. The nodes need only
    unprivileged user namespaces enabled. Each sandbox gets its own network stack, a disk cap with ENOSPC inside it,
-   and a memory limit that kills its largest process with exit code 137 while the sandbox lives on.
+   and a memory limit that kills its largest process with exit code 137 while the sandbox lives on. Every command's
+   result says what ended it (`cause`: exited, timeout, oom, killed_in_sandbox or platform) with its memory peak and
+   CPU seconds, and a lost sandbox says whether a process inside it or the platform lost it and which command ran
+   last ([api.md](docs/api.md#commands)).
 2. **A pool made of Slurm jobs.** Pilot jobs turn ordinary allocations into capacity. Dockerfiles are built once per
    pool into a shared image cache, and one gateway places each create on the least-loaded node, preferring one that
    has the image. The gateway runs sandboxes at 0.8 core each and queues further creates in FIFO order, the
