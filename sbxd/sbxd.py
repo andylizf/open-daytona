@@ -772,10 +772,12 @@ def exec_cause(rc, secs, timeout, shell_rc, error=None, outer_timeout=False, kil
         return "platform", None, "runsc exec failed to run the command"
     if rc is not None and rc > 128 and shell_rc != rc:
         sig = rc - 128
-        who = ("the shell, or the timeout around it," if shell_rc is None else
-               "the timeout around the shell (the shell itself exited %d)" % shell_rc)
-        return "killed_in_sandbox", sig, "%s died of signal %d (%s), sent from inside the sandbox" % (
-            who, sig, signal_name(sig) or "?")
+        record = ("the shell wrote no exit record" if shell_rc is None else
+                  "the shell's exit record says %d (a shell dying of a catchable signal writes its last command's "
+                  "status; a shell that lives on writes its own)" % shell_rc)
+        return "killed_in_sandbox", sig, ("the shell or the timeout around it died of signal %d (%s), which neither "
+                                          "timeout, the memory limit nor the daemon sent; %s" % (
+                                              sig, signal_name(sig) or "?", record))
     return "exited", None, None
 
 
