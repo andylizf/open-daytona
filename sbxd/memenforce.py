@@ -12,15 +12,24 @@ A killed process's memory leaves the files over the next second or two, so after
 only once that memory is released: back under the limit, down by half the victim's RSS, or 2 s on.
 
 Backstop: a sandbox past HARD_FACTOR x limit + HARD_EXTRA (it kept growing while the kill was in flight, runsc exec
-waiting on a busy node, or the kill took the wrong process) gets its busiest process (most CPU time in `runsc ps`,
-never PID 1) SIGKILLed from outside with `runsc kill --pid`, once a second while it stays past that. A runaway
-allocator is the busy process; this departs from the OOM killer's choice of victim only for a sandbox already far past
-its limit, to keep the node alive.
+waiting on a busy node, or the kill took the wrong process) gets its busiest process (most CPU time in the `runsc ps`
+table, never PID 1) SIGKILLed from outside with `runsc kill --pid`, one attempt at a time, at most once a second, while
+it stays past that. A runaway allocator is the busy process; this departs from the OOM killer's choice of victim only
+for a sandbox already far past its limit, to keep the node alive. (`runsc ps --format json` lists PIDs only, so the
+table.)
+
+Last resort: when `runsc ps` cannot name a victim (it fails, times out, or lists nothing but PID 1), or the sandbox
+stays past the hard line HARD_GRACE seconds whatever was killed, the whole sandbox is SIGKILLed from the host: its
+runsc-sandbox processes (the sentry first) and its runsc-gofer, found by their --root in /proc. That needs nothing from
+the sandbox, whose own control calls (exec, ps, kill) can all hang once it is far enough gone: one 8 GB sandbox reached
+41 GB while its runsc exec and then its runsc ps timed out for half an hour, and the other sandboxes on its node died
+with it. The kill is recorded as sandbox_kill in enforce_state.json, and sbxd reports the sandbox lost with cause oom.
 
 Input: <job dir>/sbx/<id>/enforce.json, written by sbxd when a sandbox starts or is adopted:
   {"id", "memory_gb", "state_dir", "runsc": [runsc and its global flags], "cid"}.
-Output: <id>/enforce_state.json (mem_enforced_bytes, mem_enforced_peak_bytes, oom_kills, hard_kills), rewritten when
-it changes (at most once a second), which sbxd reads for its records; events as JSON lines in --log.
+Output: <id>/enforce_state.json (mem_enforced_bytes, mem_enforced_peak_bytes, oom_kills, hard_kills, sandbox_kills,
+sandbox_kill: {t, used_mb, limit_mb, why, pids} of the whole-sandbox kill), rewritten when it changes (at most once a
+second), which sbxd reads for its records; events as JSON lines in --log.
 Control: <job dir>/mem_limit, "off" or a factor (read every 5 s).
 
 Channel to sbxd, for each command's `cause`, `mem_peak_bytes` and the lost-sandbox record (JSON lines; both ends
@@ -28,18 +37,21 @@ non-blocking, so neither process ever waits on the other):
   stdin  {"op": "open", "id", "exec", "t"}   a command started at t: report its sandbox's peak from then on
          {"op": "close", "id", "exec"}       it ended
   stdout {"ev": "peak", "id", "exec", "bytes"}                         a command's window peak rose (latest value)
-         {"ev": "killing", "id", "t0", "kind"}                         a kill was decided (kind oom or hard), sent
-                                                                        before the kill is made
-         {"ev": "kill", "id", "t0", "t", "pid", "comm", "kind"}        it landed (pid as the sandbox numbers it)
+         {"ev": "killing", "id", "t0", "kind"}                         a kill was decided (kind oom, hard or
+                                                                        sandbox), sent before the kill is made
+         {"ev": "kill", "id", "t0", "t", "pid", "comm", "kind"}        it landed (pid as the sandbox numbers it; for
+                                                                        kind sandbox the sentry's host pid)
          {"ev": "kill_none", "id", "t0", "t", "kind"}                  it found nothing to kill
 The window peak is the largest charged reading (the same 50 ms readings the limit compares) from the command's start;
 a window opened late is backfilled from the readings of the last 2 s.
 usage: memenforce.py --job-dir D --log F [--factor 1.0] [--rest-charge-mb 36] [--off]
 """
-import argparse, collections, fcntl, json, os, subprocess, threading, time, traceback
+import argparse, collections, fcntl, json, os, signal, subprocess, threading, time, traceback
 
 POLL_SEC = 0.05
 HARD_FACTOR, HARD_EXTRA = 1.5, 1 << 30
+HARD_GRACE = 10.0  # seconds past the hard line, whatever was killed, before the whole sandbox is
+PS_TIMEOUT = 10
 GB = 1 << 30
 OOM_KILL_SH = r"""L=$1; best=; bs=-1; bc=; br=0
 for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = 1 ] && continue; [ "$p" = $$ ] && continue
@@ -58,9 +70,7 @@ ap.add_argument("--factor", type=float, default=1.0)
 ap.add_argument("--off", action="store_true")
 # a cgroup sandbox's memory.current at rest (measured ~36 MiB on a hosted backend) minus gVisor's files at rest (~0.5 MiB)
 ap.add_argument("--rest-charge-mb", type=float, default=36)
-a = ap.parse_args()
-REST_CHARGE = int(a.rest_charge_mb * (1 << 20))
-SBX = os.path.join(a.job_dir, "sbx")
+a = SBX = REST_CHARGE = None  # set in __main__ (the module imports without them for tests/memenforce_test.py)
 _log_lock = threading.Lock()
 
 
@@ -136,7 +146,7 @@ class Channel:
         return out
 
 
-CH = Channel()
+CH = None  # the Channel, made in __main__
 WINDOWS = collections.defaultdict(dict)  # sandbox id -> {exec id: [start time, peak bytes]}
 
 
@@ -157,16 +167,20 @@ class Sb:
         self.spec, self.id = spec, spec["id"]
         self.d = os.path.join(SBX, self.id)
         self.memfd = None
-        self.used = self.peak = self.oom_kills = self.hard_kills = 0
-        self.busy = False
+        self.sentry = None  # host pid of its runsc-sandbox (the sentry), found with memfd
+        self.used = self.peak = self.oom_kills = self.hard_kills = self.sandbox_kills = 0
+        self.sandbox_kill = None
+        self.busy = self.hard_busy = False
         self.wait = None  # (time, charged bytes, victim RSS) of the last kill, until its memory is released
         self.last_hard = 0.0
+        self.hard_since = None  # when it went past the hard line (None while under it)
         self.written = None
         self.recent = collections.deque(maxlen=int(2 / POLL_SEC))  # (time, charged bytes): backfill for windows
         st = self.read_state()
         if st:  # a restarted enforcer keeps the counts
             self.peak, self.oom_kills = st.get("mem_enforced_peak_bytes", 0), st.get("oom_kills", 0)
             self.hard_kills = st.get("hard_kills", 0)
+            self.sandbox_kills, self.sandbox_kill = st.get("sandbox_kills", 0), st.get("sandbox_kill")
 
     def read_state(self):
         try:
@@ -176,7 +190,7 @@ class Sb:
 
     def write_state(self):
         st = {"mem_enforced_bytes": self.used, "mem_enforced_peak_bytes": self.peak, "oom_kills": self.oom_kills,
-              "hard_kills": self.hard_kills}
+              "hard_kills": self.hard_kills, "sandbox_kills": self.sandbox_kills, "sandbox_kill": self.sandbox_kill}
         if st == self.written:
             return
         try:
@@ -219,28 +233,99 @@ class Sb:
             self.wait = (time.time(), max(used, self.used), victim)
             self.busy = False
 
+    def backstop(self, used, limit, t):
+        """Past the hard line: the busiest process (hard_kill), and past HARD_GRACE seconds there the whole sandbox
+        (kill_sandbox). Each runs in its own thread, at most once a second."""
+        if used <= HARD_FACTOR * limit + HARD_EXTRA:
+            self.hard_since = None
+            return
+        if self.hard_since is None:
+            self.hard_since = t
+        if self.hard_busy or t - self.last_hard < 1.0:
+            return
+        self.hard_busy, self.last_hard = True, t
+        if t - self.hard_since >= HARD_GRACE:
+            why = "past %d MB for %.0f s whatever was killed" % ((HARD_FACTOR * limit + HARD_EXTRA) // (1 << 20),
+                                                                t - self.hard_since)
+            threading.Thread(target=self.kill_sandbox, args=(used, limit, why), daemon=True).start()
+        else:
+            threading.Thread(target=self.hard_kill, args=(used, limit), daemon=True).start()
+
     def hard_kill(self, used, limit):
-        """The busiest process from outside: `runsc ps` (host side, no exec in the sandbox), then runsc kill --pid."""
+        """The busiest process from outside: `runsc ps` (host side, no exec in the sandbox), then runsc kill --pid.
+        A ps that names no victim hands over to kill_sandbox."""
         t0 = time.time()
         CH.send({"ev": "killing", "id": self.id, "t0": t0, "kind": "hard"})
         done = {"ev": "kill_none", "id": self.id, "t0": t0, "kind": "hard"}
         try:
-            ps = json.loads(self.runsc("ps", "--format", "json", self.spec["cid"], timeout=10).stdout or "[]")
-            procs = [p for p in ps if int(p.get("PID", 0)) > 1]
+            try:
+                r = self.runsc("ps", self.spec["cid"], timeout=PS_TIMEOUT)
+                procs = [p for p in parse_ps(r.stdout) if p["PID"] > 1]
+                why = None if procs else "runsc ps (rc %s) named no process but PID 1: %s" % (
+                    r.returncode, (r.stdout + r.stderr).strip()[-200:])
+            except subprocess.TimeoutExpired:
+                procs, why = [], "runsc ps timed out after %g s" % PS_TIMEOUT
             if not procs:
+                self.kill_sandbox(used, limit, why)
                 return
-            p = max(procs, key=lambda p: (_cpu_secs(p.get("Time", "")), int(p.get("PID", 0))))
+            p = max(procs, key=lambda p: (_cpu_secs(p["Time"]), p["PID"]))
             r = self.runsc("kill", "--pid", str(p["PID"]), self.spec["cid"], "KILL", timeout=10)
             self.hard_kills += 1
             if r.returncode == 0:
-                done = {"ev": "kill", "id": self.id, "t0": t0, "pid": int(p["PID"]), "comm": str(p.get("Cmd", ""))[:60],
-                        "kind": "hard"}
-            LOG("hard_kill", id=self.id, pid=p["PID"], cmd=str(p.get("Cmd", ""))[:60], cpu=p.get("Time"),
+                done = {"ev": "kill", "id": self.id, "t0": t0, "pid": p["PID"], "comm": p["Cmd"][:60], "kind": "hard"}
+            LOG("hard_kill", id=self.id, pid=p["PID"], cmd=p["Cmd"][:60], cpu=p["Time"],
                 used_mb=used >> 20, limit_mb=limit >> 20, rc=r.returncode, secs=round(time.time() - t0, 3))
         except Exception:
             LOG("hard_kill_error", id=self.id, error=traceback.format_exc()[-300:])
         finally:
             CH.send(dict(done, t=time.time()))
+            self.hard_busy = False
+
+    def kill_sandbox(self, used, limit, why):
+        """SIGKILL the sandbox's host processes: its runsc-sandbox ones (the sentry first) and its runsc-gofer. The
+        daemon hears it as a kill of kind "sandbox" whose pid is the sentry's host pid."""
+        t0 = time.time()
+        CH.send({"ev": "killing", "id": self.id, "t0": t0, "kind": "sandbox"})
+        done = {"ev": "kill_none", "id": self.id, "t0": t0, "kind": "sandbox"}
+        try:
+            tag = "--root=%s " % self.spec["state_dir"]
+            pids = sorted((p for p, c in proc_cmdlines().items()
+                           if c.startswith(("runsc-sandbox", "runsc-gofer")) and tag in c + " "),
+                          key=lambda p: (p != self.sentry, p))
+            killed, errors = [], []
+            for p in pids:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                    killed.append(p)
+                except ProcessLookupError:
+                    pass
+                except OSError as e:
+                    errors.append("%d: %s" % (p, e))
+            if killed:
+                self.sandbox_kills += 1
+                self.sandbox_kill = {"t": round(time.time(), 3), "used_mb": used >> 20, "limit_mb": limit >> 20,
+                                     "why": why, "pids": killed}
+                self.memfd = None
+                self.write_state()
+                done = {"ev": "kill", "id": self.id, "t0": t0, "pid": killed[0], "comm": "runsc-sandbox",
+                        "kind": "sandbox"}
+            LOG("sandbox_kill" if killed else "sandbox_kill_none", id=self.id, why=why, pids=killed, errors=errors,
+                used_mb=used >> 20, limit_mb=limit >> 20, secs=round(time.time() - t0, 3))
+        except Exception:
+            LOG("sandbox_kill_error", id=self.id, why=why, error=traceback.format_exc()[-300:])
+        finally:
+            CH.send(dict(done, t=time.time()))
+            self.hard_busy = False
+
+
+def parse_ps(out):
+    """The `runsc ps` table (UID PID PPID PGID C TTY STIME TIME CMD; CMD may hold spaces) -> [{PID, Time, Cmd}]."""
+    procs = []
+    for ln in out.splitlines():
+        f = ln.split(None, 8)
+        if len(f) >= 8 and f[1].isdigit():
+            procs.append({"PID": int(f[1]), "Time": f[7], "Cmd": f[8] if len(f) > 8 else ""})
+    return procs
 
 
 def _cpu_secs(t):
@@ -253,11 +338,11 @@ def _cpu_secs(t):
             num += c
         else:
             unit = c
-            if t[i:i + 2] in ("ms", "us", "µs"):
+            if t[i:i + 2] in ("ms", "us", "µs", "ns"):
                 unit = t[i:i + 2]
                 i += 1
             v = float(num or 0)
-            total += {"h": 3600, "m": 60, "s": 1, "ms": 1e-3, "us": 1e-6, "µs": 1e-6}.get(unit, 0) * v
+            total += {"h": 3600, "m": 60, "s": 1, "ms": 1e-3, "us": 1e-6, "µs": 1e-6, "ns": 1e-9}.get(unit, 0) * v
             num = ""
         i += 1
     return total
@@ -320,6 +405,7 @@ def main():
                     pid = next((p for p, c in cmd.items() if c.startswith("runsc-sandbox")
                                 and "--root=%s " % s.spec["state_dir"] in c + " "), None)
                     if pid:
+                        s.sentry = pid
                         try:
                             s.memfd = ["/proc/%d/fd/%s" % (pid, fd) for fd in os.listdir("/proc/%d/fd" % pid)
                                        if os.readlink("/proc/%d/fd/%s" % (pid, fd)).startswith(
@@ -343,9 +429,7 @@ def main():
             if off:
                 continue
             limit = int(float(s.spec["memory_gb"]) * GB * factor)
-            if used > HARD_FACTOR * limit + HARD_EXTRA and time.time() - s.last_hard > 1.0:
-                s.last_hard = time.time()
-                threading.Thread(target=s.hard_kill, args=(used, limit), daemon=True).start()
+            s.backstop(used, limit, time.time())
             if s.busy:
                 continue
             if s.wait:
@@ -371,4 +455,9 @@ def main():
         time.sleep(max(0.0, POLL_SEC - (time.time() - t)))
 
 
-main()
+if __name__ == "__main__":
+    a = ap.parse_args()
+    CH = Channel()
+    REST_CHARGE = int(a.rest_charge_mb * (1 << 20))
+    SBX = os.path.join(a.job_dir, "sbx")
+    main()

@@ -117,7 +117,8 @@ sandbox's record in `GET /v1/sandboxes`, say why and what ran last:
 
 - `lost_cause` is `killed_in_sandbox` when PID 1 died of a signal the daemon and the memory limit did not send (the
   sentry's log, `runsc-boot.log` in the sandbox's directory, records `application exiting with killed by signal N`),
-  `oom` when the memory limit killed it (it never picks PID 1, so this does not happen in practice), and `platform`
+  `oom` when the memory limit killed it (it never picks PID 1 itself, but as a last resort it kills a sandbox still
+  far past its limit as a whole from the host; `lost_detail` then says so and why), and `platform`
   otherwise: a runsc panic, a sandbox process that ended with no record of how its init ended (killed from the host,
   node failure), or, from the gateway, a node that is gone (`last_exec` is then `null`).
 - `last_exec` is the command started last in that sandbox before the loss, running or not (a command `runsc exec`

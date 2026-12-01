@@ -784,7 +784,12 @@ def exec_cause(rc, secs, timeout, shell_rc, error=None, outer_timeout=False, kil
 def lost_cause_from(panic_text, boot_tail, kills):
     """Why a sandbox's PID 1 is gone, from its runsc panic log, the tail of its runsc boot log (runsc writes
     `application exiting with killed by signal N` there when the container's init dies of a signal) and the memory
-    limit's kills of it. -> (lost_cause, signal or None, detail)."""
+    limit's kills of it (one of kind "sandbox" is memenforce.py's last resort: it SIGKILLed the sandbox's host
+    processes, which leaves no record in either log). -> (lost_cause, signal or None, detail)."""
+    sk = next((k for k in kills if k.get("kind") == "sandbox"), None)
+    if sk:
+        return "oom", 9, "the memory limit killed the whole sandbox from the host" + (
+            " at %s MB (limit %s MB): %s" % (sk.get("used_mb"), sk.get("limit_mb"), sk["why"]) if sk.get("why") else "")
     if panic_text.strip():
         return "platform", None, "runsc panicked: " + panic_text.strip().splitlines()[0][:300]
     ms = re.findall(r"application exiting with (.+)", boot_tail)
@@ -932,6 +937,7 @@ class Sandbox:
         self.mem_last_t = None
         self.oom_kills = 0
         self.hard_kills = 0
+        self.sandbox_kill = None  # memenforce.py's whole-sandbox kill ({t, used_mb, limit_mb, why, pids}), if it made one
         # the Popen objects of the network holder and netproxy, which run as long as the sandbox: held here and waited
         # for in destroy(). A Popen dropped while its process runs goes on subprocess's module list, which every later
         # Popen() polls, one waitpid each, under a lock: with 300 sandboxes that was 600 polls per exec and most of the
@@ -1030,15 +1036,23 @@ class Sandbox:
         json.dump(spec, open(tmp, "w"))
         os.rename(tmp, os.path.join(self.d, "enforce.json"))
 
-    def read_enforce_state(self):
+    def enforce_state(self):
         try:
-            st = json.load(open(os.path.join(self.d, "enforce_state.json")))
-            self.mem_enforced = st.get("mem_enforced_bytes", 0)
-            self.mem_enforced_peak = st.get("mem_enforced_peak_bytes", 0)
-            self.oom_kills = st.get("oom_kills", 0) + st.get("hard_kills", 0)
-            self.hard_kills = st.get("hard_kills", 0)
+            return json.load(open(os.path.join(self.d, "enforce_state.json")))
         except (OSError, ValueError):
-            pass
+            return None
+
+    def read_enforce_state(self):
+        st = self.enforce_state()
+        if st is None:
+            return
+        self.mem_enforced = st.get("mem_enforced_bytes", 0)
+        self.mem_enforced_peak = st.get("mem_enforced_peak_bytes", 0)
+        self.oom_kills = st.get("oom_kills", 0) + st.get("hard_kills", 0) + st.get("sandbox_kills", 0)
+        self.hard_kills = st.get("hard_kills", 0)
+        self.sandbox_kill = st.get("sandbox_kill")
+        if self.sandbox_kill and not self.lost:
+            self.mark_lost("killed by the memory limit")
 
     def describe(self):
         self.read_enforce_state()
@@ -1404,7 +1418,9 @@ class Sandbox:
                 boot = f.read().decode("utf-8", "replace")
         except OSError:
             pass
-        self.lost_why = lost_cause_from(panic, boot, SRV.enf_kills_of(self.id))
+        sk = (self.enforce_state() or {}).get("sandbox_kill")
+        self.lost_why = lost_cause_from(panic, boot, ([dict(sk, kind="sandbox")] if sk else []) +
+                                        SRV.enf_kills_of(self.id))
         self.lost = reason
         LOG("sandbox_lost", id=self.id, lost_cause=self.lost_why[0], signal=self.lost_why[1], detail=self.lost_why[2],
             last_exec=self.last_exec and self.last_exec["exec_id"])

@@ -49,6 +49,10 @@ check("lost_killed_in_sandbox", sbxd.lost_cause_from("", BOOT, [])[:2] == ("kill
 check("lost_oom_pid1", sbxd.lost_cause_from("", BOOT, [{"pid": 1}])[:2] == ("oom", 9))
 check("lost_oom_other_pid", sbxd.lost_cause_from("", BOOT, [{"pid": 40}])[:2] == ("killed_in_sandbox", 9))
 check("lost_panic", sbxd.lost_cause_from("panic: runtime error\ngoroutine 1", BOOT, [])[0] == "platform")
+SK = {"kind": "sandbox", "pid": 4242, "used_mb": 41188, "limit_mb": 8192, "why": "runsc ps timed out after 10 s"}
+check("lost_oom_sandbox_kill", sbxd.lost_cause_from("", "I1130 boot.go:1] started\n", [SK])[:2] == ("oom", 9))
+check("lost_oom_sandbox_kill_detail", "41188 MB" in sbxd.lost_cause_from("", "", [SK])[2])
+check("lost_oom_sandbox_kill_channel", sbxd.lost_cause_from("", "", [{"kind": "sandbox", "pid": 4242}])[0] == "oom")
 check("lost_no_record", sbxd.lost_cause_from("", "I1130 boot.go:1] started\n", [])[0] == "platform")
 check("lost_init_exited", sbxd.lost_cause_from("", "application exiting with exit status 0\n", [])[0] == "platform")
 

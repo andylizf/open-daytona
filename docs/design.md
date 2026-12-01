@@ -111,8 +111,12 @@ kernel OOM killer:
   weighted by `oom_score_adj`, never PID 1. The shell reports `Killed` and the exec returns 137; the sandbox and its
   other processes live on.
 - After a kill it waits for the victim's memory to be released before judging again.
-- A sandbox past 1.5x its limit plus 1 GiB gets its busiest process killed from outside (`runsc kill`), to protect the
-  node from a runaway allocator.
+- A sandbox past 1.5x its limit plus 1 GiB gets its busiest process (most CPU time in the `runsc ps` table) killed
+  from outside (`runsc kill --pid`), to protect the node from a runaway allocator.
+- When that cannot work, because `runsc ps` fails, times out or names nothing but PID 1, or because the sandbox is still
+  past that line 10 s later, it SIGKILLs the whole sandbox from the host (its `runsc-sandbox` and `runsc-gofer`
+  processes), which needs nothing from a sandbox too far gone to answer its own control calls. The daemon reports the
+  sandbox lost with cause oom.
 - It reports each kill (decided, landed, pid, process name) and each running command's memory peak to the daemon over
   its stdin/stdout, non-blocking at both ends. The daemon waits for a kill decided before a command ended to land
   before it names the command's `cause` ([api.md](api.md#commands)).
