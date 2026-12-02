@@ -1,0 +1,2594 @@
+diff --git a/pkg/sentry/devices/memdev/zero.go b/pkg/sentry/devices/memdev/zero.go
+index 943d48e..7a11546 100644
+--- a/pkg/sentry/devices/memdev/zero.go
++++ b/pkg/sentry/devices/memdev/zero.go
+@@ -16,10 +16,12 @@ package memdev
+ 
+ import (
+ 	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+ 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+ 	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+ 	"gvisor.dev/gvisor/pkg/usermem"
+ )
+@@ -60,12 +62,31 @@ func (fd *zeroFD) Release(context.Context) {
+ 
+ // PRead implements vfs.FileDescriptionImpl.PRead.
+ func (fd *zeroFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+-	return dst.ZeroOut(ctx, dst.NumBytes())
++	return fd.read(ctx, dst)
+ }
+ 
+ // Read implements vfs.FileDescriptionImpl.Read.
+ func (fd *zeroFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+-	return dst.ZeroOut(ctx, dst.NumBytes())
++	return fd.read(ctx, dst)
++}
++
++func (*zeroFD) read(ctx context.Context, dst usermem.IOSequence) (int64, error) {
++	var total int64
++	for {
++		n, err := dst.ZeroOut(ctx, dst.NumBytes())
++		total += n
++		refusal := pgalloc.AsAdmissionError(err)
++		if refusal == nil {
++			return total, err
++		}
++		if err := kernel.RetryMemoryAdmission(ctx, refusal); err != nil {
++			if err == linuxerr.ENOMEM {
++				return 0, err
++			}
++			return total, err
++		}
++		dst = dst.DropFirst64(n)
++	}
+ }
+ 
+ // PWrite implements vfs.FileDescriptionImpl.PWrite.
+diff --git a/pkg/sentry/fsimpl/gofer/regular_file.go b/pkg/sentry/fsimpl/gofer/regular_file.go
+index 2d0020e..40ea689 100644
+--- a/pkg/sentry/fsimpl/gofer/regular_file.go
++++ b/pkg/sentry/fsimpl/gofer/regular_file.go
+@@ -163,6 +163,7 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
+ 		// writes the file, so the cached size is authoritative and reads can
+ 		// copy from the sentry's mapping of the host FD.
+ 		rw.mapped = fd.vfsfd.Mount().ReadOnly()
++		dst.Opts.Windowed = true
+ 		n, readErr = dst.CopyOutFrom(ctx, rw)
+ 		putDentryReadWriter(rw)
+ 		if d.inode.fs.opts.interop != InteropModeShared {
+diff --git a/pkg/sentry/fsimpl/host/host.go b/pkg/sentry/fsimpl/host/host.go
+index 83ee4cf..c154c63 100644
+--- a/pkg/sentry/fsimpl/host/host.go
++++ b/pkg/sentry/fsimpl/host/host.go
+@@ -988,6 +988,7 @@ func (i *inode) readFromBuf(ctx context.Context, dst *usermem.IOSequence) (int64
+ 
+ func readFromHostFD(ctx context.Context, hostFD int, dst usermem.IOSequence, offset int64, flags uint32) (int64, error) {
+ 	reader := hostfd.GetReadWriterAt(int32(hostFD), offset, flags)
++	dst.Opts.Windowed = offset >= 0
+ 	n, err := dst.CopyOutFrom(ctx, reader)
+ 	hostfd.PutReadWriterAt(reader)
+ 	return int64(n), err
+diff --git a/pkg/sentry/fsimpl/tmpfs/regular_file.go b/pkg/sentry/fsimpl/tmpfs/regular_file.go
+index b3e23f1..0e5f51d 100644
+--- a/pkg/sentry/fsimpl/tmpfs/regular_file.go
++++ b/pkg/sentry/fsimpl/tmpfs/regular_file.go
+@@ -326,7 +326,8 @@ func (rf *regularFile) CopyMapping(ctx context.Context, ms memmap.MappingSpace,
+ // Translate implements memmap.Mappable.Translate.
+ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+ 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+-	mayHuge := rf.huge && rf.inode.fs.mf.HugepagesEnabled()
++	admission := rf.inode.fs.mf.AdmissionEnabled()
++	mayHuge := rf.huge && rf.inode.fs.mf.HugepagesEnabled() && !admission
+ 
+ 	// Constrain allocation to required, rounded to the nearest
+ 	// faultAroundAlignment.
+@@ -342,6 +343,9 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
+ 	if fillEnd := (required.End + faultAroundMask) &^ faultAroundMask; fillRange.End < fillEnd { // no overflow
+ 		fillRange.End = fillEnd
+ 	}
++	if admission {
++		fillRange = required
++	}
+ 
+ 	rf.dataMu.Lock()
+ 	defer rf.dataMu.Unlock()
+@@ -593,6 +597,7 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
+ 	// memCgID can be 0 here because regularFileReadWriter.ReadToBlocks() never
+ 	// allocates from pgalloc.
+ 	rw := getRegularFileReadWriter(f, offset, 0)
++	dst.Opts.Windowed = true
+ 	n, err := dst.CopyOutFrom(ctx, rw)
+ 	putRegularFileReadWriter(rw)
+ 	fd.inode().touchAtime(fd.vfsfd.Mount())
+@@ -655,6 +660,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
+ 
+ 	// Perform the write.
+ 	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupIDFromContext(ctx))
++	src.Opts.Windowed = true
+ 	n, err := src.CopyInTo(ctx, rw)
+ 
+ 	f.inode.touchCMtimeLocked()
+diff --git a/pkg/sentry/kernel/kernel.go b/pkg/sentry/kernel/kernel.go
+index eeb4b87..09a06f4 100644
+--- a/pkg/sentry/kernel/kernel.go
++++ b/pkg/sentry/kernel/kernel.go
+@@ -172,7 +172,8 @@ type Kernel struct {
+ 	platform.Platform `state:"nosave"`
+ 
+ 	// mf provides application memory.
+-	mf *pgalloc.MemoryFile `state:"nosave"`
++	mf        *pgalloc.MemoryFile `state:"nosave"`
++	admission memoryAdmission     `state:"nosave"`
+ 
+ 	// See InitKernelArgs for the meaning of these fields.
+ 	featureSet           cpuid.FeatureSet
+@@ -2320,6 +2321,10 @@ func (k *Kernel) SetSaveError(err error) {
+ // LoadFrom.
+ func (k *Kernel) SetMemoryFile(mf *pgalloc.MemoryFile) {
+ 	k.mf = mf
++	if mf.AdmissionBudget() != nil {
++		k.admission.turn = make(chan struct{}, 1)
++		k.admission.turn <- struct{}{}
++	}
+ }
+ 
+ // MemoryFile returns the MemoryFile that provides application memory.
+diff --git a/pkg/sentry/kernel/memory_admission.go b/pkg/sentry/kernel/memory_admission.go
+new file mode 100644
+index 0000000..3907bbd
+--- /dev/null
++++ b/pkg/sentry/kernel/memory_admission.go
+@@ -0,0 +1,211 @@
++package kernel
++
++import (
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/goid"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/log"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
++)
++
++type memoryAdmission struct {
++	turn       chan struct{}
++	reclaiming <-chan struct{}
++	victim     <-chan struct{}
++}
++
++type admissionCandidate struct {
++	tg      *ThreadGroup
++	id      ThreadID
++	comm    string
++	rss     uint64
++	adj     int32
++	exiting bool
++}
++
++func chooseAdmissionVictim(candidates []admissionCandidate, limit uint64) *admissionCandidate {
++	var victim *admissionCandidate
++	var best int64
++	adjustmentUnit := int64(limit / uint64(hostarch.PageSize) / 1000)
++	for i := range candidates {
++		c := &candidates[i]
++		if c.id <= 1 || c.adj == -1000 || c.exiting {
++			continue
++		}
++		score := int64(c.rss) + int64(c.adj)*adjustmentUnit
++		if victim == nil || score > best || (score == best && c.id < victim.id) {
++			victim, best = c, score
++		}
++	}
++	return victim
++}
++
++func (k *Kernel) admissionCandidates() []admissionCandidate {
++	ns := k.RootPIDNamespace()
++	var candidates []admissionCandidate
++	for _, tg := range ns.ThreadGroups() {
++		id := ns.IDOfThreadGroup(tg)
++		ts := tg.TaskSet()
++		ts.mu.RLock()
++		task := tg.anyNonExitingTaskLocked()
++		tg.signalHandlers.mu.Lock()
++		exiting := tg.exiting
++		tg.signalHandlers.mu.Unlock()
++		if task == nil || exiting {
++			ts.mu.RUnlock()
++			continue
++		}
++		task.mu.Lock()
++		manager := task.MemoryManager()
++		comm, adj := task.image.Name, task.OOMScoreAdj()
++		task.mu.Unlock()
++		ts.mu.RUnlock()
++		if manager != nil {
++			candidates = append(candidates, admissionCandidate{
++				tg: tg, id: id, comm: comm, adj: adj,
++				rss: manager.ResidentSetSize() / uint64(hostarch.PageSize),
++			})
++		}
++	}
++	return candidates
++}
++
++func retryAdmissionSyscall(sysno uintptr) bool {
++	switch sysno {
++	case unix.SYS_READ, unix.SYS_READV, unix.SYS_PREAD64, unix.SYS_PREADV, unix.SYS_PREADV2,
++		unix.SYS_WRITE, unix.SYS_WRITEV, unix.SYS_PWRITE64, unix.SYS_PWRITEV, unix.SYS_PWRITEV2:
++		return true
++	default:
++		return false
++	}
++}
++
++func (t *Task) recordAdmissionError(err *pgalloc.AdmissionError) {
++	if t.admissionRefusal == nil {
++		t.admissionRefusal = err
++	}
++}
++
++// RetryMemoryAdmission handles a refusal at an operation that can resume
++// from its current offset. The caller must hold no MM or filesystem locks.
++func RetryMemoryAdmission(ctx context.Context, refusal *pgalloc.AdmissionError) error {
++	t := TaskFromContext(ctx)
++	if t == nil || t.goid.Load() != goid.Get() {
++		return refusal
++	}
++	switch t.resolveAdmission(refusal, false) {
++	case admissionRetry:
++		t.admissionRefusal = nil
++		return nil
++	case admissionNoVictim:
++		t.admissionRefusal = nil
++		return linuxerr.ENOMEM
++	default:
++		if !t.killed() {
++			t.admissionRefusal = nil
++		}
++		return linuxerr.EINTR
++	}
++}
++
++type admissionResult int
++
++const (
++	admissionRetry admissionResult = iota
++	admissionInterrupted
++	admissionNoVictim
++)
++
++func (t *Task) resolveAdmission(refusal *pgalloc.AdmissionError, fault bool) admissionResult {
++	k := t.k
++	budget := k.MemoryFile().AdmissionBudget()
++	a := &k.admission
++	for {
++		if t.killed() || t.Block(a.turn) != nil {
++			return admissionInterrupted
++		}
++		result, pending := t.reclaimAdmission(refusal, budget, fault)
++		a.turn <- struct{}{}
++		if pending == nil {
++			return result
++		}
++		if t.Block(pending) != nil || t.killed() {
++			return admissionInterrupted
++		}
++	}
++}
++
++func (t *Task) reclaimAdmission(refusal *pgalloc.AdmissionError, budget *pgalloc.AdmissionBudget, fault bool) (admissionResult, <-chan struct{}) {
++	k := t.k
++	a := &k.admission
++	if refusal.CanRetry() {
++		return admissionRetry, nil
++	}
++	if a.reclaiming == nil {
++		done := make(chan struct{})
++		a.reclaiming = done
++		go func() {
++			budget.Reclaim()
++			close(done)
++		}()
++	}
++	if t.Block(a.reclaiming) != nil || t.killed() {
++		return admissionInterrupted, nil
++	}
++	a.reclaiming = nil
++	if refusal.CanRetry() {
++		return admissionRetry, nil
++	}
++	if a.victim != nil {
++		select {
++		case <-a.victim:
++			a.victim = nil
++		default:
++			return admissionRetry, a.victim
++		}
++	}
++
++	for {
++		status := budget.Status()
++		if status.Limit == 0 || refusal.CanRetry() {
++			return admissionRetry, nil
++		}
++		victim := chooseAdmissionVictim(k.admissionCandidates(), status.Limit)
++		if victim == nil {
++			if !fault {
++				return admissionNoVictim, nil
++			}
++			victim = &admissionCandidate{
++				tg: t.tg, id: k.RootPIDNamespace().IDOfThreadGroup(t.tg), comm: t.Name(),
++				rss: t.MemoryManager().ResidentSetSize() / uint64(hostarch.PageSize),
++			}
++		}
++		if refusal.CanRetry() {
++			return admissionRetry, nil
++		}
++		if t.killed() {
++			return admissionInterrupted, nil
++		}
++		if err := victim.tg.SendForcedSignal(SignalInfoPriv(linux.SIGKILL)); err != nil {
++			if fault && victim.tg == t.tg {
++				return admissionInterrupted, nil
++			}
++			continue
++		}
++		budget.CountOOMKill()
++		log.Warningf("memory-admission: oom kill tgid=%d comm=%q rss_pages=%d charged=%d limit=%d", victim.id, victim.comm, victim.rss, status.Charged, status.Limit)
++		done := make(chan struct{})
++		a.victim = done
++		go func() {
++			victim.tg.WaitExited()
++			close(done)
++		}()
++		if victim.tg == t.tg {
++			return admissionInterrupted, nil
++		}
++		return admissionRetry, done
++	}
++}
+diff --git a/pkg/sentry/kernel/memory_admission_test.go b/pkg/sentry/kernel/memory_admission_test.go
+new file mode 100644
+index 0000000..ac620d3
+--- /dev/null
++++ b/pkg/sentry/kernel/memory_admission_test.go
+@@ -0,0 +1,28 @@
++package kernel
++
++import (
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/hostarch"
++)
++
++func TestChooseAdmissionVictim(t *testing.T) {
++	limit := 20_001 * uint64(hostarch.PageSize)
++	candidates := []admissionCandidate{
++		{id: 1, rss: 100_000},
++		{id: 2, rss: 100_000, adj: -1000},
++		{id: 3, rss: 100_000, exiting: true},
++		{id: 4, rss: 8_000, adj: -100},
++		{id: 6, rss: 4_001, adj: 100},
++		{id: 5, rss: 4_001, adj: 100},
++	}
++	if got := chooseAdmissionVictim(candidates, limit); got == nil || got.id != 5 {
++		t.Fatalf("victim = %+v, want PID 5", got)
++	}
++	if got := chooseAdmissionVictim(candidates[:3], limit); got != nil {
++		t.Fatalf("victim = %+v, want no eligible candidates", got)
++	}
++	if got := chooseAdmissionVictim(candidates, 999*uint64(hostarch.PageSize)); got == nil || got.id != 4 {
++		t.Fatalf("victim with zero adjustment unit = %+v, want PID 4", got)
++	}
++}
+diff --git a/pkg/sentry/kernel/task.go b/pkg/sentry/kernel/task.go
+index bdfdb51..561ce1e 100644
+--- a/pkg/sentry/kernel/task.go
++++ b/pkg/sentry/kernel/task.go
+@@ -29,6 +29,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+ 	"gvisor.dev/gvisor/pkg/sentry/ktime"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/sentry/platform"
+ 	"gvisor.dev/gvisor/pkg/sentry/usage"
+ 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+@@ -71,6 +72,8 @@ const (
+ type Task struct {
+ 	taskNode
+ 
++	admissionRefusal *pgalloc.AdmissionError `state:"nosave"`
++
+ 	// goid is the task goroutine's ID. goid is owned by the task goroutine,
+ 	// but since it's used to detect cases where non-task goroutines
+ 	// incorrectly access state owned by, or exclusive to, the task goroutine,
+diff --git a/pkg/sentry/kernel/task_context.go b/pkg/sentry/kernel/task_context.go
+index 48c0767..e9e55bd 100644
+--- a/pkg/sentry/kernel/task_context.go
++++ b/pkg/sentry/kernel/task_context.go
+@@ -63,6 +63,11 @@ func (t *Task) Value(key any) any {
+ 
+ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
+ 	switch key {
++	case pgalloc.AdmissionErrorKey{}:
++		if isTaskGoroutine {
++			return t.recordAdmissionError
++		}
++		return nil
+ 	case CtxCanTrace:
+ 		return t.CanTrace
+ 	case CtxKernel:
+diff --git a/pkg/sentry/kernel/task_run.go b/pkg/sentry/kernel/task_run.go
+index 12f51a8..ffdfccc 100644
+--- a/pkg/sentry/kernel/task_run.go
++++ b/pkg/sentry/kernel/task_run.go
+@@ -27,6 +27,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/sentry/arch"
+ 	"gvisor.dev/gvisor/pkg/sentry/ktime"
+ 	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/sentry/platform"
+ )
+ 
+@@ -310,6 +311,10 @@ func (app *runApp) execute(t *Task) taskRunState {
+ 			addr := hostarch.Addr(info.Addr())
+ 			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+ 			region.End()
++			if refusal := pgalloc.AsAdmissionError(err); refusal != nil {
++				t.resolveAdmission(refusal, true)
++				return (*runApp)(nil)
++			}
+ 			if err == nil {
+ 				// The fault was handled appropriately.
+ 				// We can resume running the application.
+diff --git a/pkg/sentry/kernel/task_syscall.go b/pkg/sentry/kernel/task_syscall.go
+index 151d831..572b0a8 100644
+--- a/pkg/sentry/kernel/task_syscall.go
++++ b/pkg/sentry/kernel/task_syscall.go
+@@ -29,6 +29,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/metric"
+ 	"gvisor.dev/gvisor/pkg/sentry/arch"
+ 	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/sentry/platform"
+ 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+ 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
+@@ -324,7 +325,34 @@ func (*runSyscallAfterSysemuStop) execute(t *Task) taskRunState {
+ }
+ 
+ func (t *Task) doSyscallInvoke(sysno uintptr, args arch.SyscallArguments) taskRunState {
++	t.admissionRefusal = nil
+ 	rval, ctrl, err := t.executeSyscall(sysno, args)
++	refusal := t.admissionRefusal
++	t.admissionRefusal = nil
++	if refusal == nil && err != nil {
++		refusal = pgalloc.AsAdmissionError(err)
++	}
++	if refusal != nil {
++		result := t.resolveAdmission(refusal, false)
++		if t.killed() {
++			return (*runInterrupt)(nil)
++		}
++		switch result {
++		case admissionNoVictim:
++			err = linuxerr.ENOMEM
++		case admissionInterrupted:
++			if rval == 0 {
++				err = linuxerr.EINTR
++			}
++		case admissionRetry:
++			if err != nil && rval == 0 && ctrl == nil && retryAdmissionSyscall(sysno) {
++				return (*runSyscallReinvoke)(nil)
++			}
++			if err != nil {
++				err = linuxerr.ENOMEM
++			}
++		}
++	}
+ 
+ 	if ctrl != nil {
+ 		if !ctrl.ignoreReturn {
+@@ -481,6 +509,8 @@ func ExtractErrno(err error, sysno int) int {
+ 		return int(err)
+ 	case *errors.Error:
+ 		return int(linuxerr.ToUnix(err))
++	case *pgalloc.AdmissionError:
++		return int(unix.ENOMEM)
+ 	case *memmap.BusError:
+ 		// Bus errors may generate SIGBUS, but for syscalls they still
+ 		// return EFAULT. See case in task_run.go where the fault is
+diff --git a/pkg/sentry/mm/address_space.go b/pkg/sentry/mm/address_space.go
+index 046b21a..973db98 100644
+--- a/pkg/sentry/mm/address_space.go
++++ b/pkg/sentry/mm/address_space.go
+@@ -117,6 +117,9 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
+ 		pma := pseg.ValuePtr()
+ 		pmaAR := pseg.Range()
+ 		pmaMapAR := pmaAR.Intersect(mapAR)
++		if mf, ok := pma.file.(*pgalloc.MemoryFile); ok && mf.AdmissionEnabled() {
++			pmaMapAR = pmaAR.Intersect(ar)
++		}
+ 		perms := pma.effectivePerms
+ 		if pma.needCOW {
+ 			perms.Write = false
+diff --git a/pkg/sentry/mm/admission_test.go b/pkg/sentry/mm/admission_test.go
+new file mode 100644
+index 0000000..d707ae5
+--- /dev/null
++++ b/pkg/sentry/mm/admission_test.go
+@@ -0,0 +1,241 @@
++package mm
++
++import (
++	"io"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/memutil"
++	"gvisor.dev/gvisor/pkg/safemem"
++	"gvisor.dev/gvisor/pkg/sentry/arch"
++	"gvisor.dev/gvisor/pkg/sentry/limits"
++	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
++	"gvisor.dev/gvisor/pkg/sentry/platform"
++	"gvisor.dev/gvisor/pkg/usermem"
++)
++
++type admissionTestPlatform struct{ platform.Platform }
++
++func (admissionTestPlatform) SupportsAddressSpaceIO() bool { return false }
++func (admissionTestPlatform) MapUnit() uint64              { return 0 }
++func (admissionTestPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
++	return &admissionTestAddressSpace{}, nil
++}
++
++type admissionTestAddressSpace struct {
++	platform.AddressSpace
++	lastMap   uint64
++	lastUnmap hostarch.AddrRange
++}
++
++func (as *admissionTestAddressSpace) MapFile(_ hostarch.Addr, f memmap.File, fr memmap.FileRange, _ hostarch.AccessType, _ bool) error {
++	as.lastMap = fr.Length()
++	_, err := f.DataFD(fr)
++	return err
++}
++func (as *admissionTestAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
++	as.lastUnmap = hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
++}
++func (*admissionTestAddressSpace) Release()  {}
++func (*admissionTestAddressSpace) PreFork()  {}
++func (*admissionTestAddressSpace) PostFork() {}
++
++func newAdmissionTestMM(t *testing.T, limit, length uint64) (*MemoryManager, *pgalloc.AdmissionBudget, hostarch.Addr) {
++	t.Helper()
++	b := pgalloc.NewAdmissionBudget(limit)
++	fd, err := memutil.CreateMemFD("mm-admission-test", 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	file := os.NewFile(uintptr(fd), "mm-admission-test")
++	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{Admission: b, DisableMemoryAccounting: true})
++	if err != nil {
++		file.Close()
++		t.Fatal(err)
++	}
++	t.Cleanup(mf.Destroy)
++	manager, err := NewMemoryManager(admissionTestPlatform{}, mf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.WithValue(context.Background(), limits.CtxLimits, limits.NewLimitSet())
++	t.Cleanup(func() {
++		manager.DecUsers(ctx)
++		b.Reclaim()
++	})
++	manager.layout = arch.MmapLayout{
++		MinAddr: 0x10000, BottomUpBase: 0x10000, TopDownBase: 1 << 40, MaxAddr: 1 << 40,
++		DefaultDirection: arch.MmapBottomUp,
++	}
++	addr, err := manager.MMap(ctx, memmap.MMapOpts{
++		Length: length, Addr: 0x10000, Fixed: true, Private: true,
++		Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return manager, b, addr
++}
++
++func TestAdmissionZeroOut(t *testing.T) {
++	const length = 1536 << 20
++	for _, tc := range []struct {
++		name  string
++		limit uint64
++		want  int64
++	}{
++		{"enabled", 1 << 30, 1 << 30},
++		{"disabled", 0, length},
++		{"partial_window", (1 << 20) + 3*uint64(hostarch.PageSize), (1 << 20) + 3*int64(hostarch.PageSize)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			manager, budget, addr := newAdmissionTestMM(t, tc.limit, length)
++			n, err := manager.ZeroOut(context.Background(), addr, length, usermem.IOOpts{})
++			if n != tc.want || (tc.limit != 0 && pgalloc.AsAdmissionError(err) == nil) || (tc.limit == 0 && err != nil) {
++				t.Fatalf("ZeroOut = (%d, %v), want %d bytes and refusal iff enabled", n, err, tc.want)
++			}
++			if got := budget.Status().Charged; got != tc.limit {
++				t.Errorf("charged = %d, want %d", got, tc.limit)
++			}
++		})
++	}
++}
++
++type windowTestContext struct {
++	context.Context
++	checks   int
++	boundary chan struct{}
++	resume   chan struct{}
++	kill     bool
++}
++
++func (ctx *windowTestContext) Killed() bool {
++	ctx.checks++
++	if ctx.checks == 2 {
++		if ctx.kill {
++			return true
++		}
++		close(ctx.boundary)
++		<-ctx.resume
++	}
++	return false
++}
++
++func TestAdmissionZeroOutInterruptedWithLimitDisabled(t *testing.T) {
++	const length = 4 << 20
++	manager, _, addr := newAdmissionTestMM(t, 0, length)
++	ctx := &windowTestContext{Context: context.Background(), kill: true}
++	if n, err := manager.ZeroOut(ctx, addr, length, usermem.IOOpts{}); n != ioWindowSize || err != linuxerr.EINTR {
++		t.Fatalf("ZeroOut = (%d, %v), want (%d, EINTR)", n, err, ioWindowSize)
++	}
++}
++
++func TestAdmissionZeroOutReleasesActiveMu(t *testing.T) {
++	const length = 4 << 20
++	manager, _, addr := newAdmissionTestMM(t, 0, length)
++	ctx := &windowTestContext{
++		Context: context.Background(), boundary: make(chan struct{}), resume: make(chan struct{}),
++	}
++	finished := make(chan struct{})
++	go func() {
++		defer close(finished)
++		if n, err := manager.ZeroOut(ctx, addr, length, usermem.IOOpts{}); n != length || err != nil {
++			t.Errorf("ZeroOut = (%d, %v)", n, err)
++		}
++	}()
++	defer func() {
++		close(ctx.resume)
++		<-finished
++	}()
++	select {
++	case <-ctx.boundary:
++	case <-time.After(5 * time.Second):
++		t.Fatal("ZeroOut did not reach a window boundary")
++	}
++	read := make(chan struct{})
++	write := make(chan struct{})
++	go func() {
++		manager.ResidentSetSize()
++		close(read)
++	}()
++	go func() {
++		manager.activeMu.Lock()
++		manager.activeMu.Unlock()
++		close(write)
++	}()
++	for _, op := range []struct {
++		name string
++		done <-chan struct{}
++	}{{"RSS reader", read}, {"writer", write}} {
++		select {
++		case <-op.done:
++		case <-time.After(5 * time.Second):
++			t.Fatalf("%s blocked at the window boundary", op.name)
++		}
++	}
++}
++
++func TestAdmissionForkCopyOnWrite(t *testing.T) {
++	const page = uint64(hostarch.PageSize)
++	parent, budget, addr := newAdmissionTestMM(t, 4*page, 4<<20)
++	ctx := context.Background()
++	for i := range 2 {
++		if err := parent.HandleUserFault(ctx, addr+hostarch.Addr(uint64(i)*page), hostarch.Write, 0); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if got := parent.as.(*admissionTestAddressSpace).lastMap; got != page {
++		t.Fatalf("fault mapped %d bytes, want %d", got, page)
++	}
++	child, err := parent.Fork(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer child.DecUsers(ctx)
++	if err := child.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
++		t.Fatal(err)
++	}
++	if got := budget.Status().Charged; got != 2*page {
++		t.Fatalf("child reading shared pages charged %d bytes, want %d", got, 2*page)
++	}
++	if err := child.HandleUserFault(ctx, addr, hostarch.Write, 0); err != nil {
++		t.Fatal(err)
++	}
++	if got := budget.Status().Charged; got != 3*page {
++		t.Fatalf("child writing one page charged %d bytes, want %d", got, 3*page)
++	}
++}
++
++func TestAdmissionDontNeedUnmapsBeforeReclaim(t *testing.T) {
++	const page = uint64(hostarch.PageSize)
++	manager, budget, addr := newAdmissionTestMM(t, page, 4<<20)
++	if err := manager.HandleUserFault(context.Background(), addr, hostarch.Write, 0); err != nil {
++		t.Fatal(err)
++	}
++	if err := manager.Decommit(addr, page); err != nil {
++		t.Fatal(err)
++	}
++	if unmapped := manager.as.(*admissionTestAddressSpace).lastUnmap; !unmapped.Contains(addr) {
++		t.Fatalf("MADV_DONTNEED unmapped %v, which does not contain %v", unmapped, addr)
++	}
++	budget.Reclaim()
++	if got := budget.Status().Charged; got != 0 {
++		t.Fatalf("MADV_DONTNEED and reclaim left %d bytes charged", got)
++	}
++}
++
++func TestAdmissionWindowedReadAtEOF(t *testing.T) {
++	const page = uint64(hostarch.PageSize)
++	manager, budget, addr := newAdmissionTestMM(t, page, 4<<20)
++	ars := hostarch.AddrRangeSeqOf(hostarch.AddrRange{Start: addr, End: addr + 2*hostarch.Addr(page)})
++	n, err := manager.CopyOutFrom(context.Background(), ars, safemem.FromIOReader{Reader: strings.NewReader("")}, usermem.IOOpts{Windowed: true})
++	if n != 0 || err != io.EOF || budget.Status().Charged != 0 {
++		t.Fatalf("read at EOF = (%d, %v), status = %+v", n, err, budget.Status())
++	}
++}
+diff --git a/pkg/sentry/mm/io.go b/pkg/sentry/mm/io.go
+index 5acfefd..68c06dc 100644
+--- a/pkg/sentry/mm/io.go
++++ b/pkg/sentry/mm/io.go
+@@ -22,6 +22,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/hostarch"
+ 	"gvisor.dev/gvisor/pkg/safemem"
+ 	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/sentry/platform"
+ 	"gvisor.dev/gvisor/pkg/sync"
+ 	"gvisor.dev/gvisor/pkg/usermem"
+@@ -110,6 +111,13 @@ func translateIOError(ctx context.Context, err error) error {
+ 	if err == nil {
+ 		return nil
+ 	}
++	if refusal := pgalloc.AsAdmissionError(err); refusal != nil {
++		refusal.Record(ctx)
++		return refusal
++	}
++	if err == linuxerr.EINTR {
++		return err
++	}
+ 	if logIOErrors {
+ 		ctx.Debugf("MM I/O error: %v", err)
+ 	}
+@@ -171,8 +179,8 @@ func (mm *MemoryManager) asCopyOut(ctx context.Context, ar hostarch.AddrRange, s
+ // +checklocksexclude:mm.mappingMu
+ // +checklocksexclude:mm.activeMu
+ func (mm *MemoryManager) imCopyOut(ctx context.Context, ar hostarch.AddrRange, src []byte, opts usermem.IOOpts) (int, error) {
+-	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+-		n, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
++	n64, err := mm.withWindowedMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(ims safemem.BlockSeq, done int64) (uint64, error) {
++		n, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src[done:])))
+ 		return n, translateIOError(ctx, err)
+ 	})
+ 	return int(n64), err
+@@ -233,8 +241,8 @@ func (mm *MemoryManager) asCopyIn(ctx context.Context, ar hostarch.AddrRange, ds
+ // +checklocksexclude:mm.mappingMu
+ // +checklocksexclude:mm.activeMu
+ func (mm *MemoryManager) imCopyIn(ctx context.Context, ar hostarch.AddrRange, dst []byte, opts usermem.IOOpts) (int, error) {
+-	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+-		n, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(dst)), ims)
++	n64, err := mm.withWindowedMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, func(ims safemem.BlockSeq, done int64) (uint64, error) {
++		n, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(dst[done:])), ims)
+ 		return n, translateIOError(ctx, err)
+ 	})
+ 	return int(n64), err
+@@ -290,12 +298,50 @@ func (mm *MemoryManager) asZeroOut(ctx context.Context, ar hostarch.AddrRange, o
+ // +checklocksexclude:mm.mappingMu
+ // +checklocksexclude:mm.activeMu
+ func (mm *MemoryManager) imZeroOut(ctx context.Context, ar hostarch.AddrRange, opts usermem.IOOpts) (int64, error) {
+-	return mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(dsts safemem.BlockSeq) (uint64, error) {
++	return mm.withWindowedMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(dsts safemem.BlockSeq, _ int64) (uint64, error) {
+ 		n, err := safemem.ZeroSeq(dsts)
+ 		return n, translateIOError(ctx, err)
+ 	})
+ }
+ 
++const ioWindowSize = 64 << 10
++
++func (mm *MemoryManager) withWindowedMappings(ctx context.Context, ar hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool, f func(safemem.BlockSeq, int64) (uint64, error)) (int64, error) {
++	var done int64
++	for ar.Start < ar.End {
++		if ctx.Killed() {
++			return done, linuxerr.EINTR
++		}
++		window := hostarch.AddrRange{Start: ar.Start, End: ar.Start + min(ar.End-ar.Start, ioWindowSize)}
++		n, err := mm.withInternalMappings(ctx, window, at, ignorePermissions, func(bs safemem.BlockSeq) (uint64, error) {
++			return f(bs, done)
++		})
++		done += n
++		if err != nil || n < int64(window.Length()) {
++			return done, err
++		}
++		ar.Start = window.End
++	}
++	return done, nil
++}
++
++func (mm *MemoryManager) withWindowedVecMappings(ctx context.Context, ars hostarch.AddrRangeSeq, at hostarch.AccessType, ignorePermissions bool, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
++	var done int64
++	for !ars.IsEmpty() {
++		if ctx.Killed() {
++			return done, linuxerr.EINTR
++		}
++		window := ars.TakeFirst64(ioWindowSize)
++		n, err := mm.withVecInternalMappings(ctx, window, at, ignorePermissions, f)
++		done += n
++		if err != nil || n < window.NumBytes() {
++			return done, err
++		}
++		ars = ars.DropFirst64(n)
++	}
++	return done, nil
++}
++
+ // CopyOutFrom implements usermem.IO.CopyOutFrom.
+ //
+ // +checklocksexclude:mm.mappingMu
+@@ -310,6 +356,12 @@ func (mm *MemoryManager) CopyOutFrom(ctx context.Context, ars hostarch.AddrRange
+ 	if ars.NumBytes() == 0 {
+ 		return 0, nil
+ 	}
++	if opts.Windowed {
++		if mm.mf.AdmissionEnabled() {
++			return mm.copyOutFromWindows(ctx, ars, src, opts.IgnorePermissions)
++		}
++		return mm.withWindowedVecMappings(ctx, ars, hostarch.Write, opts.IgnorePermissions, src.ReadToBlocks)
++	}
+ 
+ 	// Do AddressSpace IO if applicable.
+ 	if mm.asioEnabled(opts) && ars.NumBytes() < rwMapMinBytes {
+@@ -346,6 +398,36 @@ func (mm *MemoryManager) CopyOutFrom(ctx context.Context, ars hostarch.AddrRange
+ 	return mm.withVecInternalMappings(ctx, ars, hostarch.Write, opts.IgnorePermissions, src.ReadToBlocks)
+ }
+ 
++func (mm *MemoryManager) copyOutFromWindows(ctx context.Context, ars hostarch.AddrRangeSeq, src safemem.Reader, ignorePermissions bool) (int64, error) {
++	// Read only the bytes available in each window before reserving their
++	// destination. In particular, a read at EOF needs no backing.
++	buffer := getByteSlicePtr(int(min(ars.NumBytes(), ioWindowSize)))
++	defer putByteSlicePtr(buffer)
++	var done int64
++	for !ars.IsEmpty() {
++		if ctx.Killed() {
++			return done, linuxerr.EINTR
++		}
++		length := min(ars.NumBytes(), int64(len(*buffer)))
++		bs := safemem.BlockSeqOf(safemem.BlockFromSafeSlice((*buffer)[:length]))
++		n, readErr := src.ReadToBlocks(bs)
++		if n != 0 {
++			copied, err := mm.withVecInternalMappings(ctx, ars.TakeFirst64(int64(n)), hostarch.Write, ignorePermissions, func(dsts safemem.BlockSeq) (uint64, error) {
++				return safemem.CopySeq(dsts, bs.TakeFirst64(n))
++			})
++			done += copied
++			if err != nil {
++				return done, err
++			}
++		}
++		if readErr != nil || int64(n) < length {
++			return done, readErr
++		}
++		ars = ars.DropFirst64(int64(n))
++	}
++	return done, nil
++}
++
+ // CopyInTo implements usermem.IO.CopyInTo.
+ //
+ // +checklocksexclude:mm.mappingMu
+@@ -360,6 +442,9 @@ func (mm *MemoryManager) CopyInTo(ctx context.Context, ars hostarch.AddrRangeSeq
+ 	if ars.NumBytes() == 0 {
+ 		return 0, nil
+ 	}
++	if opts.Windowed {
++		return mm.withWindowedVecMappings(ctx, ars, hostarch.Read, opts.IgnorePermissions, dst.WriteFromBlocks)
++	}
+ 
+ 	// Do AddressSpace IO if applicable.
+ 	if mm.asioEnabled(opts) && ars.NumBytes() < rwMapMinBytes {
+@@ -813,6 +898,10 @@ func (mm *MemoryManager) getIOMappingsLocked(pseg pmaIterator, ar hostarch.AddrR
+ 	if ar.End <= pseg.End() {
+ 		// Since only one pma is involved, we can return its internal mappings
+ 		// directly, avoiding a slice allocation.
++		ar, refusal := pseg.admitIOPrefix(ar)
++		if ar.Length() == 0 {
++			return safemem.BlockSeq{}, nil, refusal
++		}
+ 		ims, err := pseg.getInternalMappingsLocked(ar)
+ 		if err != nil {
+ 			if _, ok := err.(memmap.BufferedIOFallbackErr); ok {
+@@ -820,7 +909,7 @@ func (mm *MemoryManager) getIOMappingsLocked(pseg pmaIterator, ar hostarch.AddrR
+ 			}
+ 			return safemem.BlockSeq{}, nil, err
+ 		}
+-		return ims, nil, nil
++		return ims, nil, refusal
+ 	}
+ 
+ slowPath:
+@@ -897,6 +986,10 @@ func (mm *MemoryManager) getVecIOMappingsLocked(ars hostarch.AddrRangeSeq, at ho
+ func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, ims []safemem.Block, t *ioBufTracker, unbufBytes uint64) ([]safemem.Block, *ioBufTracker, uint64, error) {
+ 	for {
+ 		pmaAR := ar.Intersect(pseg.Range())
++		pmaAR, refusal := pseg.admitIOPrefix(pmaAR)
++		if pmaAR.Length() == 0 {
++			return ims, t, unbufBytes, refusal
++		}
+ 		if pims, err := pseg.getInternalMappingsLocked(pmaAR); err == nil {
+ 			// Append the internal mappings that correspond to pmaAR to ims.
+ 			for ; !pims.IsEmpty(); pims = pims.Tail() {
+@@ -936,6 +1029,9 @@ func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarc
+ 				return ims, t, unbufBytes, err
+ 			}
+ 		}
++		if refusal != nil {
++			return ims, t, unbufBytes, refusal
++		}
+ 		if ar.End <= pseg.End() {
+ 			return ims, t, unbufBytes, nil
+ 		}
+@@ -943,6 +1039,15 @@ func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarc
+ 	}
+ }
+ 
++func (pseg pmaIterator) admitIOPrefix(ar hostarch.AddrRange) (hostarch.AddrRange, error) {
++	if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok {
++		n, err := mf.AdmitPrefix(pseg.fileRangeOf(ar))
++		ar.End = ar.Start + hostarch.Addr(n)
++		return ar, err
++	}
++	return ar, nil
++}
++
+ type ioBuf struct {
+ 	unbufBytesBefore uint64
+ 	file             memmap.File
+diff --git a/pkg/sentry/mm/pma.go b/pkg/sentry/mm/pma.go
+index d7ac351..7057454 100644
+--- a/pkg/sentry/mm/pma.go
++++ b/pkg/sentry/mm/pma.go
+@@ -262,6 +262,10 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
+ 
+ 	// Limit the range we allocate to ar, aligned to hugepage boundaries.
+ 	hugeMaskAR := hugepageAligned(ar)
++	admission := mm.mf.AdmissionEnabled()
++	if admission {
++		hugeMaskAR = ar
++	}
+ 	// The range in which we iterate vmas and pmas is still limited to ar, to
+ 	// ensure that we don't allocate or COW-break a pma we don't need.
+ 	pseg, pgap := mm.pmas.Find(ar.Start)
+@@ -332,7 +336,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
+ 					// hugepage-backed, the caller won't commit every allocated
+ 					// page since hugeMaskAR is ar expanded to huge alignment,
+ 					// unless only one page in optAR falls into the huge page.
+-					if callerIndirectCommit && (huge || allocAR.Length() == hostarch.Addr(hostarch.PageSize)) {
++					if callerIndirectCommit && (huge || (!admission && allocAR.Length() == hostarch.Addr(hostarch.PageSize))) {
+ 						allocOpts.Mode = pgalloc.AllocateCallerIndirectCommit
+ 					}
+ 					fr, err := mm.mf.Allocate(uint64(allocAR.Length()), allocOpts)
+@@ -443,7 +447,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
+ 						// to benefit from copying nearby pages, so if the vma
+ 						// is executable, only copy the pages required.
+ 						copyAR = pseg.Range().Intersect(ar)
+-					} else if vma.growsDown || vma.isStack {
++					} else if !admission && (vma.growsDown || vma.isStack) {
+ 						// In most cases, the new process will not use most of
+ 						// its stack before exiting or invoking execve(); it is
+ 						// especially unlikely to return very far down its call
+@@ -469,6 +473,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
+ 						// holds close to N copies of it, where Linux holds one.
+ 						copyAR = pseg.Range().Intersect(ar)
+ 					}
++					if admission {
++						copyAR.End = min(copyAR.End, copyAR.Start+hostarch.Addr(hostarch.PageSize))
++					}
+ 					// Get internal mappings from the pma to copy from.
+ 					ims, err := pseg.getInternalMappingsLocked(copyAR)
+ 					if err != nil {
+@@ -799,6 +806,12 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
+ 		psar := pseg.Range().Intersect(ar)
+ 		f := pseg.ValuePtr().file
+ 		fr := pseg.fileRangeOf(psar)
++		if mf, ok := f.(*pgalloc.MemoryFile); ok {
++			if err := mf.Admit(fr); err != nil {
++				mm.activeMu.Unlock()
++				return prs, translateIOError(ctx, err)
++			}
++		}
+ 		f.IncRef(fr, memCgID)
+ 		prs = append(prs, PinnedRange{
+ 			Source: psar,
+@@ -1085,6 +1098,11 @@ func (pseg pmaIterator) getInternalMappingsLocked(ar hostarch.AddrRange) (safeme
+ func (pseg pmaIterator) internalMappingsOfLocked(ar hostarch.AddrRange) (safemem.BlockSeq, error) {
+ 	pma := pseg.ValuePtr()
+ 	if !pma.internalMappings.IsEmpty() {
++		if mf, ok := pma.file.(*pgalloc.MemoryFile); ok {
++			if err := mf.Admit(pseg.fileRangeOf(ar)); err != nil {
++				return safemem.BlockSeq{}, err
++			}
++		}
+ 		return pma.internalMappings.DropFirst64(uint64(ar.Start - pseg.Start())).TakeFirst64(uint64(ar.Length())), nil
+ 	}
+ 	// This must use maxPerms (instead of perms) because some permission
+@@ -1104,7 +1122,7 @@ func (pseg pmaIterator) internalMappingsOfLocked(ar hostarch.AddrRange) (safemem
+ // reading.
+ func (pseg pmaIterator) internalMappingsUncached() bool {
+ 	mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile)
+-	return ok && mf.IsAsyncLoading() && pseg.Range().Length() > asyncLoadMapUnit
++	return ok && (mf.AdmissionEnabled() || (mf.IsAsyncLoading() && pseg.Range().Length() > asyncLoadMapUnit))
+ }
+ 
+ func (pseg pmaIterator) fileRange() memmap.FileRange {
+diff --git a/pkg/sentry/mm/syscalls.go b/pkg/sentry/mm/syscalls.go
+index dd40f91..e819a54 100644
+--- a/pkg/sentry/mm/syscalls.go
++++ b/pkg/sentry/mm/syscalls.go
+@@ -161,7 +161,7 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
+ 		// Get pmas and map as requested.
+ 		mm.populateVMAAndUnlock(ctx, vseg, ar, opts.PlatformEffect)
+ 
+-	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize):
++	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize) && !mm.mf.AdmissionEnabled():
+ 		// NOTE(b/63077076, b/63360184): Get pmas and map eagerly in the hope
+ 		// that doing so will save on future page faults. We only do this for
+ 		// anonymous mappings, since otherwise the cost of
+@@ -1250,9 +1250,14 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
+ 		}
+ 		for pseg.Ok() && pseg.Start() < vsegAR.End {
+ 			pma := pseg.ValuePtr()
+-			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
++			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) &&
++				(mm.mf.AdmissionBudget() == nil || !mm.hasPinned || mm.mf.HasUniqueRef(pseg.fileRange())) {
+ 				psegAR := pseg.Range().Intersect(vsegAR)
+ 				if !psegAR.IsHugePageAligned() {
++					if mm.mf.AdmissionBudget() != nil && !didUnmapAS {
++						mm.unmapASLocked(ar)
++						didUnmapAS = true
++					}
+ 					firstHugeStart := psegAR.Start.HugeRoundDown()
+ 					firstHugeEnd := firstHugeStart + hostarch.Addr(hostarch.HugePageSize)
+ 					lastWholeHugeEnd := psegAR.End.HugeRoundDown()
+diff --git a/pkg/sentry/pgalloc/admission.go b/pkg/sentry/pgalloc/admission.go
+new file mode 100644
+index 0000000..2f24e04
+--- /dev/null
++++ b/pkg/sentry/pgalloc/admission.go
+@@ -0,0 +1,400 @@
++package pgalloc
++
++import (
++	"errors"
++	"fmt"
++	"sync"
++	"sync/atomic"
++
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/log"
++	"gvisor.dev/gvisor/pkg/sentry/memmap"
++)
++
++type AdmissionBudget struct {
++	limit atomic.Uint64
++
++	configMu sync.Mutex
++	mu       sync.Mutex
++	files    map[*MemoryFile]*memAcctSet
++	charged  uint64
++	oomKills uint64
++}
++
++type AdmissionStatus struct {
++	Limit    uint64
++	Charged  uint64
++	OOMKills uint64
++}
++
++func NewAdmissionBudget(limit uint64) *AdmissionBudget {
++	b := &AdmissionBudget{files: make(map[*MemoryFile]*memAcctSet)}
++	b.limit.Store(limit)
++	return b
++}
++
++func (b *AdmissionBudget) Status() AdmissionStatus {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return AdmissionStatus{b.limit.Load(), b.charged, b.oomKills}
++}
++
++func (b *AdmissionBudget) CountOOMKill() AdmissionStatus {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.oomKills++
++	return AdmissionStatus{b.limit.Load(), b.charged, b.oomKills}
++}
++
++func (b *AdmissionBudget) register(f *MemoryFile) {
++	b.configMu.Lock()
++	defer b.configMu.Unlock()
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.files[f] = &memAcctSet{}
++}
++
++func (b *AdmissionBudget) unregister(f *MemoryFile) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	s := b.files[f]
++	for seg := s.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
++		b.charged -= seg.Range().Length()
++	}
++	delete(b.files, f)
++}
++
++func (b *AdmissionBudget) memoryFiles() []*MemoryFile {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	files := make([]*MemoryFile, 0, len(b.files))
++	for f := range b.files {
++		files = append(files, f)
++	}
++	return files
++}
++
++func (b *AdmissionBudget) SetLimit(limit uint64) {
++	b.configMu.Lock()
++	defer b.configMu.Unlock()
++	if b.limit.Load() == 0 && limit != 0 {
++		// Existing allocations may already have mappings anywhere in their
++		// ranges. Take their references as the upper bound on that exposure.
++		files := b.memoryFiles()
++		for _, f := range files {
++			f.mu.Lock()
++		}
++		defer func() {
++			for i := len(files) - 1; i >= 0; i-- {
++				files[i].mu.Unlock()
++			}
++		}()
++		inventory := make(map[*MemoryFile]*memAcctSet, len(files))
++		var charged uint64
++		for _, f := range files {
++			if f.file == nil {
++				continue
++			}
++			s := &memAcctSet{}
++			inventory[f] = s
++			add := func(fr memmap.FileRange) {
++				f.forEachChunk(fr, func(chunk *chunkInfo, part memmap.FileRange) bool {
++					part, _ = normalizeAdmission(part, f.opts.AdmissionHuge || chunk.huge)
++					charged += insertAdmission(s, part)
++					return true
++				})
++			}
++			for seg := f.memAcct.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
++				add(seg.Range())
++			}
++			// Include backing left by a failed hole punch on a freed range.
++			if seeker := f.newHostFileDataSeeker(); seeker != nil {
++				for cursor := uint64(0); cursor < seeker.size; {
++					fr, err := seeker.dataAtOrAfter(cursor)
++					if err != nil {
++						log.Warningf("memory-admission: unable to inventory backing: %v", err)
++						add(memmap.FileRange{Start: cursor, End: seeker.size})
++						break
++					}
++					if fr.Length() == 0 {
++						break
++					}
++					add(fr)
++					cursor = fr.End
++				}
++			} else if size := f.TotalSize(); size != 0 {
++				add(memmap.FileRange{Start: 0, End: size})
++			}
++		}
++		b.mu.Lock()
++		b.files, b.charged = inventory, charged
++		b.limit.Store(limit)
++		b.mu.Unlock()
++		return
++	}
++
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.limit.Store(limit)
++	if limit == 0 {
++		for _, s := range b.files {
++			s.RemoveAll()
++		}
++		b.charged = 0
++	}
++}
++
++func (b *AdmissionBudget) Reclaim() {
++	for _, f := range b.memoryFiles() {
++		f.evictForAdmission()
++		f.drainAdmissionWaste()
++	}
++}
++
++func (f *MemoryFile) evictForAdmission() {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.destroyed {
++		return
++	}
++	f.startEvictionsLocked()
++	pending := make(map[EvictableMemoryUser]*evictableMemoryUserInfo, len(f.evictable))
++	for user, eviction := range f.evictable {
++		pending[user] = eviction
++	}
++	for user, eviction := range pending {
++		for !f.destroyed && f.evictable[user] == eviction {
++			f.releaseCond.Wait()
++		}
++	}
++}
++
++type AdmissionError struct {
++	file *MemoryFile
++	fr   memmap.FileRange
++}
++
++type AdmissionErrorKey struct{}
++
++func (e *AdmissionError) Record(ctx context.Context) {
++	if record, ok := ctx.Value(AdmissionErrorKey{}).(func(*AdmissionError)); ok {
++		record(e)
++	}
++}
++
++func AsAdmissionError(err error) *AdmissionError {
++	var refusal *AdmissionError
++	if errors.As(err, &refusal) {
++		return refusal
++	}
++	var bus *memmap.BusError
++	if errors.As(err, &bus) {
++		return AsAdmissionError(bus.Err)
++	}
++	return nil
++}
++
++func (e *AdmissionError) Error() string {
++	return fmt.Sprintf("memory admission refused %d backing bytes", e.fr.Length())
++}
++
++func (e *AdmissionError) CanRetry() bool {
++	b := e.file.opts.Admission
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	s := b.files[e.file]
++	return s == nil || b.limit.Load() == 0 || fits(b.charged, b.limit.Load(), missingAdmission(s, e.fr))
++}
++
++func fits(charged, limit, missing uint64) bool {
++	return missing == 0 || (charged <= limit && missing <= limit-charged)
++}
++
++func missingAdmission(s *memAcctSet, fr memmap.FileRange) uint64 {
++	missing := fr.Length()
++	for seg := s.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
++		missing -= seg.Range().Intersect(fr).Length()
++	}
++	return missing
++}
++
++func insertAdmission(s *memAcctSet, fr memmap.FileRange) uint64 {
++	var added uint64
++	for gap := s.LowerBoundGap(fr.Start); gap.Ok() && gap.Start() < fr.End; {
++		hole := gap.Range().Intersect(fr)
++		s.Insert(gap, hole, memAcctInfo{})
++		added += hole.Length()
++		gap = s.LowerBoundGap(hole.End)
++	}
++	return added
++}
++
++func normalizeAdmission(fr memmap.FileRange, huge bool) (memmap.FileRange, uint64) {
++	unit := uint64(hostarch.PageSize)
++	if huge {
++		unit = uint64(hostarch.HugePageSize)
++	}
++	fr.Start &^= unit - 1
++	fr.End = (fr.End + unit - 1) &^ (unit - 1)
++	return fr, unit
++}
++
++func (f *MemoryFile) AdmissionEnabled() bool {
++	b := f.opts.Admission
++	return b != nil && b.limit.Load() != 0
++}
++
++func (f *MemoryFile) AdmissionBudget() *AdmissionBudget {
++	return f.opts.Admission
++}
++
++func (f *MemoryFile) canReadByMapping(fr memmap.FileRange) bool {
++	if !f.AdmissionEnabled() {
++		return true
++	}
++	b := f.opts.Admission
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.limit.Load() == 0 || missingAdmission(b.files[f], fr) == 0
++}
++
++func (f *MemoryFile) Admit(fr memmap.FileRange) error {
++	_, err := f.admit(fr, false)
++	return err
++}
++
++func (f *MemoryFile) AdmitPrefix(fr memmap.FileRange) (uint64, error) {
++	return f.admit(fr, true)
++}
++
++func (f *MemoryFile) admit(fr memmap.FileRange, prefix bool) (uint64, error) {
++	if !f.AdmissionEnabled() {
++		return fr.Length(), nil
++	}
++	b := f.opts.Admission
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	limit := b.limit.Load()
++	if limit == 0 {
++		return fr.Length(), nil
++	}
++
++	// Host shmem faults can allocate an entire huge page at once.
++	req := fr
++	fr, unit := normalizeAdmission(fr, f.opts.AdmissionHuge || f.chunksLoad()[fr.Start/chunkSize].huge)
++	s := b.files[f]
++	missing := missingAdmission(s, fr)
++	var err error
++	if !fits(b.charged, limit, missing) {
++		if !prefix {
++			return 0, &AdmissionError{f, fr}
++		}
++		var available uint64
++		if b.charged < limit {
++			available = limit - b.charged
++		}
++		cursor := fr.Start
++		for gap := s.LowerBoundGap(fr.Start); gap.Ok() && gap.Start() < fr.End; gap = gap.NextGap() {
++			hole := gap.Range().Intersect(fr)
++			if hole.Length() > available {
++				cursor = (hole.Start + available) &^ (unit - 1)
++				break
++			}
++			available -= hole.Length()
++		}
++		err = &AdmissionError{f, memmap.FileRange{Start: cursor, End: cursor + unit}}
++		if cursor <= req.Start {
++			return 0, err
++		}
++		fr.End = cursor
++		missing = missingAdmission(s, fr)
++	}
++	if missing != 0 {
++		b.charged += insertAdmission(s, fr)
++	}
++	return min(req.End, fr.End) - req.Start, err
++}
++
++func (f *MemoryFile) uncharge(fr memmap.FileRange) {
++	b := f.opts.Admission
++	if b == nil || b.limit.Load() == 0 {
++		return
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	s := b.files[f]
++	if f.opts.AdmissionHuge || f.chunksLoad()[fr.Start/chunkSize].huge {
++		unit := uint64(hostarch.HugePageSize)
++		fr.Start = (fr.Start + unit - 1) &^ (unit - 1)
++		fr.End = hostarch.HugePageRoundDown(fr.End)
++		if fr.Start >= fr.End {
++			return
++		}
++	}
++	b.charged -= fr.Length() - missingAdmission(s, fr)
++	s.RemoveRange(fr)
++}
++
++func (f *MemoryFile) unchargeReleased(fr memmap.FileRange) {
++	if f.opts.AdmissionHuge && f.AdmissionEnabled() {
++		unit := uint64(hostarch.HugePageSize)
++		first := hostarch.HugePageRoundDown(fr.Start)
++		last := hostarch.HugePageRoundDown(fr.End - 1)
++		for _, start := range [...]uint64{first, last} {
++			edge := memmap.FileRange{Start: start, End: start + unit}
++			if fr.IsSupersetOf(edge) {
++				continue
++			}
++			safe := true
++			for seg := f.memAcct.LowerBoundSegment(start); seg.Ok() && seg.Start() < edge.End; seg = seg.NextSegment() {
++				if !fr.IsSupersetOf(seg.Range().Intersect(edge)) {
++					safe = false
++					break
++				}
++			}
++			if safe && f.decommitFile(edge) == nil {
++				fr.Start = min(fr.Start, edge.Start)
++				fr.End = max(fr.End, edge.End)
++			}
++		}
++	}
++	f.uncharge(fr)
++}
++
++func (f *MemoryFile) drainAdmissionWaste() {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	for !f.destroyed {
++		gap := f.unwasteSmall.LastLargeEnoughGap(1)
++		if !gap.Ok() {
++			if f.releasesInFlight == 0 {
++				break
++			}
++			f.releaseCond.Wait()
++			continue
++		}
++		fr := gap.Range()
++		const maxRelease = 128 << 20
++		fr.Start = fr.End - min(fr.Length(), maxRelease)
++		f.unwasteSmall.Insert(gap, fr, unwasteInfo{})
++		f.subSmallWasteLocked(fr.Length())
++		f.releaseLocked(fr, false)
++	}
++}
++
++func (f *MemoryFile) zeroAfterFailedPunch(fr memmap.FileRange) {
++	b := f.opts.Admission
++	if b != nil {
++		b.mu.Lock()
++		defer b.mu.Unlock()
++		if b.limit.Load() != 0 {
++			s := b.files[f]
++			for seg := s.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
++				f.manuallyZero(seg.Range().Intersect(fr))
++			}
++			return
++		}
++	}
++	f.manuallyZero(fr)
++}
+diff --git a/pkg/sentry/pgalloc/admission_test.go b/pkg/sentry/pgalloc/admission_test.go
+new file mode 100644
+index 0000000..b2c0e92
+--- /dev/null
++++ b/pkg/sentry/pgalloc/admission_test.go
+@@ -0,0 +1,168 @@
++package pgalloc
++
++import (
++	"os"
++	"sync"
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/memutil"
++	"gvisor.dev/gvisor/pkg/safemem"
++	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/usage"
++)
++
++const admissionPage = uint64(hostarch.PageSize)
++
++func newAdmissionTestFile(t *testing.T, b *AdmissionBudget) *MemoryFile {
++	t.Helper()
++	fd, err := memutil.CreateMemFD("admission-test", 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	file := os.NewFile(uintptr(fd), "admission-test")
++	f, err := NewMemoryFile(file, MemoryFileOpts{Admission: b})
++	if err != nil {
++		file.Close()
++		t.Fatal(err)
++	}
++	t.Cleanup(f.Destroy)
++	return f
++}
++
++func TestAdmissionConcurrentSharedBudget(t *testing.T) {
++	const pages = 32
++	b := NewAdmissionBudget(pages * admissionPage)
++	files := []*MemoryFile{newAdmissionTestFile(t, b), newAdmissionTestFile(t, b)}
++	start := make(chan struct{})
++	type allocation struct {
++		f  *MemoryFile
++		fr memmap.FileRange
++	}
++	allocated := make(chan allocation, 128)
++	var wg sync.WaitGroup
++	for i := range 128 {
++		wg.Go(func() {
++			<-start
++			f := files[i%len(files)]
++			fr, err := f.Allocate(admissionPage, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndCommit})
++			if err != nil && AsAdmissionError(err) == nil {
++				t.Errorf("Allocate: %v", err)
++			}
++			if err == nil {
++				allocated <- allocation{f, fr}
++			}
++			if s := b.Status(); s.Charged > s.Limit {
++				t.Errorf("status = %+v, charge exceeded limit", s)
++			}
++		})
++	}
++	close(start)
++	wg.Wait()
++	close(allocated)
++	if got := b.Status().Charged; got != pages*admissionPage {
++		t.Errorf("charged = %d, want %d", got, pages*admissionPage)
++	}
++	for a := range allocated {
++		a.f.DecRef(a.fr)
++	}
++}
++
++func TestAdmissionSharedOffsetsAndDecommit(t *testing.T) {
++	b := NewAdmissionBudget(3 * admissionPage)
++	f := newAdmissionTestFile(t, b)
++	fr, err := f.Allocate(4*admissionPage, AllocOpts{Kind: usage.Anonymous})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.DecRef(fr)
++	first := memmap.FileRange{Start: fr.Start, End: fr.Start + 2*admissionPage}
++	second := memmap.FileRange{Start: fr.Start + admissionPage, End: fr.Start + 3*admissionPage}
++	if err := f.Admit(first); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := f.MapInternal(second, hostarch.Write); err != nil {
++		t.Fatal(err)
++	}
++	if got := b.Status().Charged; got != 3*admissionPage {
++		t.Fatalf("overlapping reservations charged %d, want %d", got, 3*admissionPage)
++	}
++	ims, err := f.MapInternal(first, hostarch.Write)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if n, err := safemem.ZeroSeq(ims); n != first.Length() || err != nil {
++		t.Fatalf("zeroing admitted pages = (%d, %v)", n, err)
++	}
++	before, err := f.TotalUsage()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.Decommit(first)
++	if got := b.Status().Charged; got != admissionPage {
++		t.Fatalf("charge after decommit = %d, want %d", got, admissionPage)
++	}
++	after, err := f.TotalUsage()
++	if err != nil || after >= before {
++		t.Fatalf("host usage before decommit = %d, after = (%d, %v)", before, after, err)
++	}
++}
++
++func TestAdmissionRecycleAndDrain(t *testing.T) {
++	b := NewAdmissionBudget(admissionPage)
++	f := newAdmissionTestFile(t, b)
++	opts := AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndCommit}
++	first, err := f.Allocate(admissionPage, opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.DecRef(first)
++	if got := b.Status().Charged; got != admissionPage {
++		t.Fatalf("retained waste charge = %d, want %d", got, admissionPage)
++	}
++	second, err := f.Allocate(admissionPage, opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if second != first || b.Status().Charged != admissionPage {
++		t.Fatalf("recycled = %v, original = %v, status = %+v", second, first, b.Status())
++	}
++	f.DecRef(second)
++	other := newAdmissionTestFile(t, b)
++	_, err = other.Allocate(admissionPage, opts)
++	refusal := AsAdmissionError(err)
++	if refusal == nil || refusal.CanRetry() {
++		t.Fatalf("allocation before reclaim = %v", err)
++	}
++	b.Reclaim()
++	if got := b.Status().Charged; got != 0 {
++		t.Fatalf("reclaim left %d bytes charged", got)
++	}
++	if !refusal.CanRetry() {
++		t.Fatal("allocation still does not fit after reclaim")
++	}
++}
++
++func TestAdmissionLimitTransitions(t *testing.T) {
++	b := NewAdmissionBudget(0)
++	f := newAdmissionTestFile(t, b)
++	fr, err := f.Allocate(2*admissionPage, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndCommit})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.DecRef(fr)
++	b.SetLimit(admissionPage)
++	if got := b.Status().Charged; got != 2*admissionPage {
++		t.Fatalf("charge on enable = %d, want %d", got, 2*admissionPage)
++	}
++	if err := f.Admit(fr); err != nil {
++		t.Fatalf("readmission below current charge: %v", err)
++	}
++	if _, err := f.Allocate(admissionPage, AllocOpts{Mode: AllocateAndCommit}); AsAdmissionError(err) == nil {
++		t.Fatalf("new charge below current charge returned %v", err)
++	}
++	b.SetLimit(0)
++	if got := b.Status().Charged; got != 0 {
++		t.Fatalf("charge on disable = %d", got)
++	}
++}
+diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
+index a2300c0..5283341 100644
+--- a/pkg/sentry/pgalloc/pgalloc.go
++++ b/pkg/sentry/pgalloc/pgalloc.go
+@@ -157,8 +157,9 @@ type MemoryFile struct {
+ 	// true while SaveTo waits for every waste page to be released.
+ 	//
+ 	// smallWaste and releaseAllWaste are protected by mu.
+-	smallWaste      uint64
+-	releaseAllWaste bool
++	smallWaste       uint64
++	releaseAllWaste  bool
++	releasesInFlight int
+ 
+ 	// releaseCond is signaled (with mu locked) when haveWaste or destroyed
+ 	// transitions from false to true.
+@@ -387,6 +388,9 @@ type evictableMemoryUserInfo struct {
+ 
+ // MemoryFileOpts provides options to NewMemoryFile.
+ type MemoryFileOpts struct {
++	Admission     *AdmissionBudget
++	AdmissionHuge bool
++
+ 	// DelayedEviction controls the extent to which the MemoryFile may delay
+ 	// eviction of evictable allocations.
+ 	DelayedEviction DelayedEvictionType
+@@ -508,6 +512,9 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
+ 	if !opts.DisableIMAWorkAround {
+ 		hostmm.IMAWorkAroundForMemFile(file.Fd())
+ 	}
++	if opts.Admission != nil {
++		opts.Admission.register(f)
++	}
+ 	return f, nil
+ }
+ 
+@@ -534,7 +541,7 @@ func (f *MemoryFile) Destroy() {
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
+ 	f.destroyed = true
+-	f.releaseCond.Signal()
++	f.releaseCond.Broadcast()
+ }
+ 
+ // Preconditions: f.mu must be locked.
+@@ -564,6 +571,9 @@ func (f *MemoryFile) releaserDestroyLocked() {
+ 		}
+ 		chunk.mapping = 0
+ 	}
++	if f.opts.Admission != nil {
++		f.opts.Admission.unregister(f)
++	}
+ }
+ 
+ // AllocOpts are options used in MemoryFile.Allocate.
+@@ -665,7 +675,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange,
+ 	alloc := allocState{
+ 		length:     length,
+ 		opts:       opts,
+-		willCommit: opts.Mode != AllocateUncommitted,
++		willCommit: opts.Mode != AllocateUncommitted || opts.ReaderFunc != nil,
+ 		huge:       opts.Huge && f.opts.ExpectHugepages,
+ 	}
+ 
+@@ -806,6 +816,13 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
+ 		var uwgap unwasteGapIterator
+ 		uwgap, fr = findRecyclable(unwaste, alloc)
+ 		if uwgap.Ok() {
++			if err = f.Admit(fr); err != nil {
++				if alloc.willCommit {
++					return memmap.FileRange{}, err
++				}
++				err = nil
++				goto retryFree
++			}
+ 			alloc.recycled = true
+ 			unwaste.Insert(uwgap, fr, unwasteInfo{})
+ 			if !alloc.huge {
+@@ -875,6 +892,11 @@ retryFree:
+ 			End:   ufgap.End(),
+ 		}
+ 	}
++	if alloc.willCommit {
++		if err := f.Admit(fr); err != nil {
++			return memmap.FileRange{}, err
++		}
++	}
+ 	unfree.Insert(ufgap, fr, unfreeInfo{refs: 1})
+ 	// These pages should all be known-decommitted; mark them
+ 	// unknown-commitment, since they can be concurrently committed by the
+@@ -1150,10 +1172,13 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
+ 		panic(fmt.Sprintf("invalid range: %v", fr))
+ 	}
+ 
+-	f.decommitOrManuallyZero(fr)
++	punched := f.decommitOrManuallyZero(fr)
+ 
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
++	if punched {
++		f.uncharge(fr)
++	}
+ 	f.memAcct.MutateFullRange(fr, func(maseg memAcctIterator) bool {
+ 		ma := maseg.ValuePtr()
+ 		if ma.knownCommitted {
+@@ -1172,6 +1197,9 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
+ }
+ 
+ func (f *MemoryFile) commitFile(fr memmap.FileRange) error {
++	if err := f.Admit(fr); err != nil {
++		return err
++	}
+ 	// "The default operation (i.e., mode is zero) of fallocate() allocates the
+ 	// disk space within the range specified by offset and len." - fallocate(2)
+ 	return unix.Fallocate(
+@@ -1238,13 +1266,15 @@ func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
+ 	return wroteAll
+ }
+ 
+-func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
++func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) bool {
+ 	if err := f.decommitFile(fr); err != nil {
+ 		log.Warningf("PERF: Failed to decommit %v: %v; zeroing manually", fr, err)
+ 		// Zero the pages manually. This won't reduce memory usage, but at
+ 		// least ensures that the pages will be zeroed when reallocated.
+-		f.manuallyZero(fr)
++		f.zeroAfterFailedPunch(fr)
++		return false
+ 	}
++	return true
+ }
+ 
+ // HasUniqueRef returns true if all pages in the given range have exactly one
+@@ -1484,7 +1514,10 @@ MainLoop:
+ 
+ // Preconditions: f.mu must be locked; it may be unlocked and reacquired.
+ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
++	f.releasesInFlight++
+ 	defer func() {
++		f.releasesInFlight--
++		f.releaseCond.Broadcast()
+ 		maseg := f.memAcct.LowerBoundSegmentSplitBefore(fr.Start)
+ 		for maseg.Ok() && maseg.Start() < fr.End {
+ 			maseg = f.memAcct.SplitAfter(maseg, fr.End)
+@@ -1507,8 +1540,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
+ 		// Decommit the range being released, then mark the released range as
+ 		// freed.
+ 		f.mu.Unlock()
+-		f.decommitOrManuallyZero(fr)
++		punched := f.decommitOrManuallyZero(fr)
+ 		f.mu.Lock()
++		if punched {
++			f.unchargeReleased(fr)
++		}
+ 		f.unfreeSmall.RemoveFullRange(fr)
+ 		return
+ 	}
+@@ -1544,8 +1580,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
+ 			}
+ 			hugeFR := memmap.FileRange{firstHugeStart, firstHugeEnd}
+ 			f.mu.Unlock()
+-			f.decommitOrManuallyZero(hugeFR)
++			punched := f.decommitOrManuallyZero(hugeFR)
+ 			f.mu.Lock()
++			if punched {
++				f.uncharge(hugeFR)
++			}
+ 			f.unfreeHuge.RemoveFullRange(hugeFR)
+ 		} else {
+ 			f.subreleased[firstHugeStart] = newSubrel
+@@ -1600,8 +1639,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
+ 		}
+ 	}
+ 	f.mu.Unlock()
+-	f.decommitOrManuallyZero(decommitFR)
++	punched := f.decommitOrManuallyZero(decommitFR)
+ 	f.mu.Lock()
++	if punched {
++		f.uncharge(decommitFR)
++	}
+ 	if freeFR.Length() != 0 {
+ 		f.unfreeHuge.RemoveFullRange(freeFR)
+ 	}
+@@ -1615,6 +1657,9 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
+ 	if at.Execute {
+ 		return safemem.BlockSeq{}, linuxerr.EACCES
+ 	}
++	if err := f.Admit(fr); err != nil {
++		return safemem.BlockSeq{}, err
++	}
+ 
+ 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+ 		if err := amfl.awaitLoad(fr); err != nil {
+@@ -1999,6 +2044,9 @@ func (f *MemoryFile) File() *os.File {
+ 
+ // DataFD implements memmap.File.DataFD.
+ func (f *MemoryFile) DataFD(fr memmap.FileRange) (int, error) {
++	if err := f.Admit(fr); err != nil {
++		return -1, err
++	}
+ 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+ 		if err := amfl.awaitLoad(fr); err != nil {
+ 			return -1, err
+@@ -2091,6 +2139,9 @@ func (f *MemoryFile) startEvictionGoroutineLocked(user EvictableMemoryUser, info
+ 			}
+ 			if info.ranges.IsEmpty() {
+ 				delete(f.evictable, user)
++				if f.opts.Admission != nil {
++					f.releaseCond.Broadcast()
++				}
+ 				f.mu.Unlock()
+ 				return
+ 			}
+diff --git a/pkg/sentry/pgalloc/save_restore.go b/pkg/sentry/pgalloc/save_restore.go
+index 2a4f1f0..3a0e995 100644
+--- a/pkg/sentry/pgalloc/save_restore.go
++++ b/pkg/sentry/pgalloc/save_restore.go
+@@ -203,7 +203,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
+ 			f.releaseCond.Signal()
+ 		}
+ 	}
+-	for f.haveWaste {
++	for f.haveWaste || f.releasesInFlight != 0 {
+ 		f.mu.Unlock()
+ 		runtime.Gosched()
+ 		f.mu.Lock()
+@@ -412,16 +412,31 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
+ 	f.commitSeq = 0
+ 	maseg := f.memAcct.FirstSegment()
+ 	unscannedStart := uint64(0)
+-	scanRange := func(fr memmap.FileRange, wasCommitted bool) {
++	scanRange := func(fr memmap.FileRange, wasCommitted bool) error {
+ 		if fr.Length() == 0 {
+-			return
++			return nil
+ 		}
++		var pgBuf [hostarch.PageSize]byte
++		var scanErr error
+ 		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+ 			bs := chunk.sliceAt(chunkFR)
++			useMapping := f.canReadByMapping(chunkFR)
+ 			pageSize := int(hostarch.PageSize)
+ 			for pgoff := 0; pgoff < len(bs); pgoff += pageSize {
+ 				pg := bs[pgoff : pgoff+pageSize]
+ 				off := chunkFR.Start + uint64(pgoff)
++				if !useMapping {
++					n, err := unix.Pread(f.FD(), pgBuf[:], int64(off))
++					if err != nil {
++						scanErr = err
++						return false
++					}
++					if n != len(pgBuf) {
++						scanErr = io.ErrUnexpectedEOF
++						return false
++					}
++					pg = pgBuf[:]
++				}
+ 				isZeroed := bytes.Equal(pg, zeroPage)
+ 				if isZeroed {
+ 					if !wasCommitted {
+@@ -450,11 +465,11 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
+ 			f.mu.Lock()
+ 			return true
+ 		})
++		return scanErr
+ 	}
+ 	scanPossiblyCommittedRange := func(fr memmap.FileRange) error {
+ 		if dataSeeker == nil {
+-			scanRange(fr, false /* wasCommitted */)
+-			return nil
++			return scanRange(fr, false /* wasCommitted */)
+ 		}
+ 		for fr.Length() != 0 {
+ 			data, err := dataSeeker.dataAtOrAfter(fr.Start)
+@@ -468,7 +483,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
+ 				maseg = updateAddRange(maseg, hole, false /* wasCommitted */, false /* nowCommitted */)
+ 			}
+ 			dataFR := memmap.FileRange{hole.End, min(data.End, fr.End)}
+-			scanRange(dataFR, false /* wasCommitted */)
++			if err := scanRange(dataFR, false /* wasCommitted */); err != nil {
++				return err
++			}
+ 			fr.Start = dataFR.End
+ 		}
+ 		return nil
+@@ -496,7 +513,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
+ 			alreadyCommittedBytes += fr.Length()
+ 			maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
+ 		case wasCommitted:
+-			scanRange(fr, true /* wasCommitted */)
++			scanErr = scanRange(fr, true /* wasCommitted */)
+ 		default:
+ 			scanErr = scanPossiblyCommittedRange(fr)
+ 		}
+@@ -1170,7 +1187,10 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
+ 	if err := proto.Unmarshal(data, &pb); err != nil {
+ 		return fmt.Errorf("failed to unmarshal metadata: %w", err)
+ 	}
+-	if err := f.importMetadataProto(&pb); err != nil {
++	f.mu.Lock()
++	err = f.importMetadataProto(&pb)
++	f.mu.Unlock()
++	if err != nil {
+ 		return fmt.Errorf("failed to import metadata: %w", err)
+ 	}
+ 	chunks := f.chunksLoad()
+@@ -1283,6 +1303,14 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
+ 			continue
+ 		}
+ 		maFR := maseg.Range()
++		var admissionErr error
++		f.forEachChunk(maFR, func(_ *chunkInfo, part memmap.FileRange) bool {
++			admissionErr = f.Admit(part)
++			return admissionErr == nil
++		})
++		if admissionErr != nil {
++			return admissionErr
++		}
+ 		amount := maFR.Length()
+ 		// Wait for all chunks spanned by this segment to be madvised.
+ 		for madviseEnd.Load() < maFR.End {
+diff --git a/pkg/sentry/platform/platform.go b/pkg/sentry/platform/platform.go
+index 65f1246..f37f353 100644
+--- a/pkg/sentry/platform/platform.go
++++ b/pkg/sentry/platform/platform.go
+@@ -32,6 +32,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/sentry/arch"
+ 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
+ 	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/timing"
+ 	"gvisor.dev/gvisor/pkg/usermem"
+ )
+@@ -610,6 +611,9 @@ func (s StaticSeccompInfo) HottestSyscalls() []uintptr {
+ 
+ // Options is a collection variables and flags for platform initialization.
+ type Options struct {
++	MemoryAdmission     *pgalloc.AdmissionBudget
++	MemoryAdmissionHuge bool
++
+ 	// DeviceFile is the device file to use (e.g. /dev/kvm for the KVM
+ 	// platform).
+ 	DeviceFile *fd.FD
+diff --git a/pkg/sentry/platform/systrap/subprocess.go b/pkg/sentry/platform/systrap/subprocess.go
+index e944494..521b539 100644
+--- a/pkg/sentry/platform/systrap/subprocess.go
++++ b/pkg/sentry/platform/systrap/subprocess.go
+@@ -367,6 +367,20 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
+ 		return sp, nil
+ 	}
+ 
++	sharedLength := uint64(stubContextQueueRegionLen + stubContextRegionLen)
++	totalLength := sharedLength
++	if seccompNotify {
++		totalLength += sysmsg.PerThreadSharedStackSize
++	}
++	backing, err := memoryFile.Allocate(totalLength, pgalloc.AllocOpts{
++		Kind: usage.System,
++		Dir:  pgalloc.TopDown,
++		Mode: pgalloc.AllocateCallerIndirectCommit,
++	})
++	if err != nil {
++		return nil, err
++	}
++
+ 	// The following goroutine is responsible for creating the first traced
+ 	// thread, and responding to requests to make additional threads in the
+ 	// traced process. The process will be killed and reaped when the
+@@ -389,11 +403,14 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
+ 	// Initialize the syscall thread.
+ 	ptraceThread, err := create()
+ 	if err != nil {
++		memoryFile.DecRef(backing)
+ 		return nil, err
+ 	}
+ 	sp.sysmsgInitRegs = ptraceThread.initRegs
+ 
+ 	if err := sp.initSyscallThread(ptraceThread, seccompNotify); err != nil {
++		ptraceThread.kill()
++		memoryFile.DecRef(backing)
+ 		return nil, err
+ 	}
+ 
+@@ -410,14 +427,15 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
+ 
+ 	sp.unmap()
+ 	sp.usertrap = usertrap.New(disablePatching)
+-	sp.mapSharedRegions()
++	stackStart := backing.Start + sharedLength
++	sp.mapSharedRegions(memmap.FileRange{Start: backing.Start, End: stackStart})
+ 	sp.mapPrivateRegions()
+ 
+ 	// The main stub doesn't need sysmsg threads.
+ 	if seccompNotify {
+ 		// Create the initial sysmsg thread.
+ 		atomic.AddUint32(&sp.contextQueue.numThreadsToWakeup, 1)
+-		if err := sp.createSysmsgThread(); err != nil {
++		if err := sp.createSysmsgThread(memmap.FileRange{Start: stackStart, End: backing.End}); err != nil {
+ 			return nil, err
+ 		}
+ 		sp.numSysmsgThreads++
+@@ -432,18 +450,15 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
+ //
+ // Should be called before any sysmsg threads are created.
+ // Initializes s.contextQueue and s.threadContextRegion.
+-func (s *subprocess) mapSharedRegions() {
++func (s *subprocess) mapSharedRegions(regions memmap.FileRange) {
+ 	if s.contextQueue != nil || s.threadContextRegion != 0 {
+ 		panic("contextQueue or threadContextRegion was already initialized")
+ 	}
+ 
+-	opts := pgalloc.AllocOpts{
+-		Kind: usage.System,
+-		Dir:  pgalloc.TopDown,
+-	}
+-
+ 	// Map shared regions into the sentry.
+-	contextQueueFR, contextQueue := mmapContextQueueForSentry(s.memoryFile, opts)
++	mid := regions.Start + uint64(stubContextQueueRegionLen)
++	contextQueueFR := memmap.FileRange{Start: regions.Start, End: mid}
++	contextQueue := mmapContextQueueForSentry(s.memoryFile, contextQueueFR)
+ 	contextQueue.init()
+ 
+ 	// Map thread context region into the syscall thread.
+@@ -462,10 +477,7 @@ func (s *subprocess) mapSharedRegions() {
+ 	s.contextQueue = contextQueue
+ 
+ 	// Map thread context region into the sentry.
+-	threadContextFR, err := s.memoryFile.Allocate(uint64(stubContextRegionLen), opts)
+-	if err != nil {
+-		panic("failed to allocate a new subprocess context memory region")
+-	}
++	threadContextFR := memmap.FileRange{Start: mid, End: regions.End}
+ 	sentryThreadContextRegionAddr, errno := hostsyscall.RawSyscall6(
+ 		unix.SYS_MMAP,
+ 		0,
+@@ -1049,7 +1061,7 @@ func (s *subprocess) kickSysmsgThread() bool {
+ 	if s.numSysmsgThreads < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
+ 		s.numSysmsgThreads++
+ 		s.kickSysmsgMu.Unlock()
+-		if err := s.createSysmsgThread(); err != nil {
++		if err := s.createSysmsgThread(memmap.FileRange{}); err != nil {
+ 			log.Warningf("Unable to create a new stub thread: %s", err)
+ 			s.kickSysmsgMu.Lock()
+ 			s.numSysmsgThreads--
+@@ -1138,12 +1150,30 @@ func initSysmsgThreadPriority() {
+ 
+ // createSysmsgThread creates a new sysmsg thread.
+ // The thread starts processing any available context in the context queue.
+-func (s *subprocess) createSysmsgThread() error {
+-	return s.withAliveRLock(s.createSysmsgThreadLocked)
++func (s *subprocess) createSysmsgThread(fr memmap.FileRange) error {
++	if fr.Length() == 0 {
++		var err error
++		fr, err = s.memoryFile.Allocate(uint64(sysmsg.PerThreadSharedStackSize), pgalloc.AllocOpts{
++			Kind: usage.System,
++			Dir:  pgalloc.TopDown,
++			Mode: pgalloc.AllocateCallerIndirectCommit,
++		})
++		if err != nil {
++			return fmt.Errorf("failed to allocate a new stack: %w", err)
++		}
++	}
++	exposed := false
++	err := s.withAliveRLock(func() error {
++		return s.createSysmsgThreadLocked(fr, &exposed)
++	})
++	if err != nil && !exposed {
++		s.memoryFile.DecRef(fr)
++	}
++	return err
+ }
+ 
+ // +checklocksread:s.aliveMu
+-func (s *subprocess) createSysmsgThreadLocked() error {
++func (s *subprocess) createSysmsgThreadLocked(fr memmap.FileRange, exposed *bool) error {
+ 	// Create a new seccomp process.
+ 	var r requestThread
+ 	r.thread = make(chan *thread)
+@@ -1177,20 +1207,6 @@ func (s *subprocess) createSysmsgThreadLocked() error {
+ 		return fmt.Errorf("error waiting for new clone: expected SIGSTOP, got %v", sig)
+ 	}
+ 
+-	// Allocate a new stack for the BPF process.
+-	opts := pgalloc.AllocOpts{
+-		Kind: usage.System,
+-		Dir:  pgalloc.TopDown,
+-	}
+-	fr, err := s.memoryFile.Allocate(uint64(sysmsg.PerThreadSharedStackSize), opts)
+-	if err != nil {
+-		return fmt.Errorf("failed to allocate a new stack: %w", err)
+-	}
+-	defer func() {
+-		if !success {
+-			s.memoryFile.DecRef(fr)
+-		}
+-	}()
+ 	sysThread := &sysmsgThread{
+ 		thread:     p,
+ 		subproc:    s,
+@@ -1227,6 +1243,7 @@ func (s *subprocess) createSysmsgThreadLocked() error {
+ 	if err != nil {
+ 		return fmt.Errorf("mmap failed: %w", err)
+ 	}
++	*exposed = true
+ 
+ 	if err := sysThread.init(sentryStackAddr, sysmsgStackAddr); err != nil {
+ 		return err
+diff --git a/pkg/sentry/platform/systrap/subprocess_unsafe.go b/pkg/sentry/platform/systrap/subprocess_unsafe.go
+index aa91013..781f585 100644
+--- a/pkg/sentry/platform/systrap/subprocess_unsafe.go
++++ b/pkg/sentry/platform/systrap/subprocess_unsafe.go
+@@ -60,11 +60,7 @@ func (s *subprocess) getThreadContextFromID(cid uint64) *sysmsg.ThreadContext {
+ 	return (*sysmsg.ThreadContext)(unsafe.Pointer(tcSlot))
+ }
+ 
+-func mmapContextQueueForSentry(memoryFile *pgalloc.MemoryFile, opts pgalloc.AllocOpts) (memmap.FileRange, *contextQueue) {
+-	fr, err := memoryFile.Allocate(uint64(stubContextQueueRegionLen), opts)
+-	if err != nil {
+-		panic("failed to allocate a new subprocess context memory region")
+-	}
++func mmapContextQueueForSentry(memoryFile *pgalloc.MemoryFile, fr memmap.FileRange) *contextQueue {
+ 	addr, errno := hostsyscall.RawSyscall6(
+ 		unix.SYS_MMAP,
+ 		0,
+@@ -76,7 +72,7 @@ func mmapContextQueueForSentry(memoryFile *pgalloc.MemoryFile, opts pgalloc.Allo
+ 		panic(fmt.Sprintf("mmap failed for subprocess context memory region: %v", errno))
+ 	}
+ 
+-	return fr, (*contextQueue)(unsafe.Pointer(addr))
++	return (*contextQueue)(unsafe.Pointer(addr))
+ }
+ 
+ func saveFPState(ctx *sharedContext, ac *arch.Context64) {
+diff --git a/pkg/sentry/platform/systrap/syscall_thread.go b/pkg/sentry/platform/systrap/syscall_thread.go
+index 608ef55..c4e214e 100644
+--- a/pkg/sentry/platform/systrap/syscall_thread.go
++++ b/pkg/sentry/platform/systrap/syscall_thread.go
+@@ -87,6 +87,7 @@ func (t *syscallThread) init(seccompNotify bool) error {
+ 	opts := pgalloc.AllocOpts{
+ 		Kind: usage.System,
+ 		Dir:  pgalloc.TopDown,
++		Mode: pgalloc.AllocateCallerIndirectCommit,
+ 	}
+ 	fr, err := t.subproc.memoryFile.Allocate(uint64(syscallThreadMessageSize), opts)
+ 	if err != nil {
+@@ -144,6 +145,7 @@ func (t *syscallThread) destroy() {
+ 			arch.SyscallArgument{Value: syscallThreadMessageSize})
+ 		if err != nil {
+ 			t.thread.Warningf("munmap failed: %v", err)
++			return
+ 		}
+ 	}
+ 	t.subproc.memoryFile.DecRef(t.stackRange)
+diff --git a/pkg/sentry/platform/systrap/systrap.go b/pkg/sentry/platform/systrap/systrap.go
+index 3e31921..1bf038c 100644
+--- a/pkg/sentry/platform/systrap/systrap.go
++++ b/pkg/sentry/platform/systrap/systrap.go
+@@ -307,7 +307,7 @@ func New(opts platform.Options) (*Systrap, error) {
+ 		maxChildThreads = maxSysmsgThreads + 1
+ 	}
+ 
+-	mf, err := createMemoryFile()
++	mf, err := createMemoryFile(opts.MemoryAdmission, opts.MemoryAdmissionHuge)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -431,14 +431,16 @@ func init() {
+ 	platform.Register("systrap", &constructor{})
+ }
+ 
+-func createMemoryFile() (*pgalloc.MemoryFile, error) {
++func createMemoryFile(admission *pgalloc.AdmissionBudget, admissionHuge bool) (*pgalloc.MemoryFile, error) {
+ 	const memfileName = "systrap-memory"
+ 	fd, err := memutil.CreateMemFD(memfileName, 0)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("error creating memfd: %v", err)
+ 	}
+ 	memfile := os.NewFile(uintptr(fd), memfileName)
+-	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{})
++	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
++		Admission: admission, AdmissionHuge: admissionHuge,
++	})
+ 	if err != nil {
+ 		memfile.Close()
+ 		return nil, fmt.Errorf("error creating pgalloc.MemoryFile: %v", err)
+diff --git a/pkg/sentry/syscalls/linux/error.go b/pkg/sentry/syscalls/linux/error.go
+index 7da5caa..499925e 100644
+--- a/pkg/sentry/syscalls/linux/error.go
++++ b/pkg/sentry/syscalls/linux/error.go
+@@ -23,6 +23,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/log"
+ 	"gvisor.dev/gvisor/pkg/metric"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+ 	"gvisor.dev/gvisor/pkg/sync"
+ )
+@@ -68,6 +69,13 @@ func handleIOErrorImpl(ctx context.Context, partialResult bool, errOrig, intr er
+ 		// Typical successful syscall.
+ 		return true, nil
+ 	}
++	if refusal := pgalloc.AsAdmissionError(errOrig); refusal != nil {
++		refusal.Record(ctx)
++		if partialResult {
++			return true, nil
++		}
++		return true, refusal
++	}
+ 
+ 	// Translate error, if possible, to consolidate errors from other packages
+ 	// into a smaller set of errors from linuxerr package.
+diff --git a/pkg/usermem/usermem.go b/pkg/usermem/usermem.go
+index 41493ac..cc6d07b 100644
+--- a/pkg/usermem/usermem.go
++++ b/pkg/usermem/usermem.go
+@@ -126,6 +126,10 @@ type IO interface {
+ 
+ // IOOpts contains options applicable to all IO methods.
+ type IOOpts struct {
++	// Windowed allows CopyOutFrom and CopyInTo to call their I/O callback
++	// more than once for a single operation.
++	Windowed bool
++
+ 	// If IgnorePermissions is true, application-defined memory protections set
+ 	// by mmap(2) or mprotect(2) will be ignored. (Memory protections required
+ 	// by the target of the mapping are never ignored.)
+diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
+index be3a0e4..bb19869 100644
+--- a/runsc/boot/controller.go
++++ b/runsc/boot/controller.go
+@@ -425,7 +425,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
+ 	}
+ 
+ 	// Create the main MemoryFile.
+-	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
++	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP, cm.l.admission)
+ 	if err != nil {
+ 		return fmt.Errorf("creating memory file: %v", err)
+ 	}
+@@ -774,6 +774,20 @@ func (cm *containerManager) Signal(args *sentryapi.SignalArgs, _ *struct{}) erro
+ 	return cm.l.signal(args.CID, args.PID, args.Signo, args.Mode)
+ }
+ 
++func (cm *containerManager) MemoryAdmissionLimit(args *sentryapi.MemoryAdmissionArgs, out *sentryapi.MemoryAdmissionStatus) error {
++	cm.l.mu.Lock()
++	defer cm.l.mu.Unlock()
++	if _, ok := cm.l.processes[execID{cid: args.CID}]; !ok {
++		return fmt.Errorf("container %q is unknown", args.CID)
++	}
++	if args.Limit != nil {
++		cm.l.admission.SetLimit(*args.Limit)
++	}
++	status := cm.l.admission.Status()
++	*out = sentryapi.MemoryAdmissionStatus{Limit: status.Limit, Charged: status.Charged, OOMKills: status.OOMKills}
++	return nil
++}
++
+ // CreateTraceSession creates a new trace session.
+ func (cm *containerManager) CreateTraceSession(args *sentryapi.CreateTraceSessionArgs, _ *struct{}) error {
+ 	log.Debugf("containerManager.CreateTraceSession: config: %+v", args.Config)
+diff --git a/runsc/boot/loader.go b/runsc/boot/loader.go
+index 8ed6683..283e469 100644
+--- a/runsc/boot/loader.go
++++ b/runsc/boot/loader.go
+@@ -206,7 +206,8 @@ func (s loaderState) String() string {
+ // Loader keeps state needed to start the kernel and run the container.
+ type Loader struct {
+ 	// k is the kernel.
+-	k *kernel.Kernel
++	k         *kernel.Kernel
++	admission *pgalloc.AdmissionBudget
+ 
+ 	// ctrl is the control server.
+ 	ctrl *controller
+@@ -707,6 +708,7 @@ func New(args Args) (*Loader, error) {
+ 
+ 	eid := execID{cid: args.ID}
+ 	l := &Loader{
++		admission:    pgalloc.NewAdmissionBudget(args.Conf.MemoryAdmissionLimit),
+ 		sandboxID:    args.ID,
+ 		freeOSMemory: runtimedebug.FreeOSMemory,
+ 		noRootContainer: noRootContainer{
+@@ -837,7 +839,7 @@ func New(args Args) (*Loader, error) {
+ 		}
+ 		unix.Close(args.CPUDMALatencyFD)
+ 	}
+-	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, &l.pinRing, 0 /* tscOffset */)
++	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, &l.pinRing, 0 /* tscOffset */, l.admission, args.HostTHP)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("creating platform: %w", err)
+ 	}
+@@ -855,7 +857,7 @@ func New(args Args) (*Loader, error) {
+ 	}
+ 
+ 	// Create memory file.
+-	mf, err := createMemoryFile(args.Conf.AppHugePages, args.HostTHP)
++	mf, err := createMemoryFile(args.Conf.AppHugePages, args.HostTHP, l.admission)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("creating memory file: %w", err)
+ 	}
+@@ -1242,7 +1244,7 @@ func (l *Loader) Destroy() {
+ 	refs.OnExit()
+ }
+ 
+-func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, pinRing *pinring.PinRing, tscOffset uint64) (platform.Platform, error) {
++func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, pinRing *pinring.PinRing, tscOffset uint64, admission *pgalloc.AdmissionBudget, hostTHP HostTHP) (platform.Platform, error) {
+ 	platformName := conf.Platform
+ 	p, err := platform.Lookup(conf.Platform)
+ 	if err != nil {
+@@ -1260,6 +1262,8 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
+ 		SandboxID:              sandboxID,
+ 		StartupTimer:           startupTimer,
+ 		PinRing:                pinRing,
++		MemoryAdmission:        admission,
++		MemoryAdmissionHuge:    admissionUsesHugePages(hostTHP),
+ 	})
+ 	if err != nil {
+ 		return nil, err
+@@ -1278,7 +1282,16 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
+ 	return plat, nil
+ }
+ 
+-func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, error) {
++func admissionUsesHugePages(hostTHP HostTHP) bool {
++	switch hostTHP.ShmemEnabled {
++	case "always", "within_size", "force":
++		return true
++	default:
++		return false
++	}
++}
++
++func createMemoryFile(appHugePages bool, hostTHP HostTHP, admission *pgalloc.AdmissionBudget) (*pgalloc.MemoryFile, error) {
+ 	const memfileName = "runsc-memory"
+ 	memfd, err := memutil.CreateMemFD(memfileName, 0)
+ 	if err != nil {
+@@ -1287,6 +1300,8 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile,
+ 	memfile := os.NewFile(uintptr(memfd), memfileName)
+ 
+ 	mfopts := pgalloc.MemoryFileOpts{
++		Admission:     admission,
++		AdmissionHuge: admissionUsesHugePages(hostTHP),
+ 		// We can't enable pgalloc.MemoryFileOpts.UseHostMemcgPressure even if
+ 		// there are memory cgroups specified, because at this point we're already
+ 		// in a mount namespace in which the relevant cgroupfs is not visible.
+diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
+index 990f4e5..e43bc88 100644
+--- a/runsc/boot/restore.go
++++ b/runsc/boot/restore.go
+@@ -393,7 +393,7 @@ func (r *restorer) restore(l *Loader) error {
+ 	r.timer.Reached("specs validated")
+ 
+ 	tscOffset, willJumpBackwards := r.computeTSCOffset()
+-	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing, tscOffset)
++	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing, tscOffset, l.admission, l.hostTHP)
+ 	if err != nil {
+ 		return fmt.Errorf("creating platform: %v", err)
+ 	}
+diff --git a/runsc/boot/sentryapi/controller.go b/runsc/boot/sentryapi/controller.go
+index cad9acb..55dc70c 100644
+--- a/runsc/boot/sentryapi/controller.go
++++ b/runsc/boot/sentryapi/controller.go
+@@ -190,6 +190,19 @@ type WaitFSRestoreArgs struct {
+ // ContMgrSignal sends a signal to a container.
+ const ContMgrSignal = "containerManager.Signal"
+ 
++const ContMgrMemoryAdmissionLimit = "containerManager.MemoryAdmissionLimit"
++
++type MemoryAdmissionArgs struct {
++	CID   string
++	Limit *uint64
++}
++
++type MemoryAdmissionStatus struct {
++	Limit    uint64
++	Charged  uint64
++	OOMKills uint64
++}
++
+ // SignalDeliveryMode enumerates different signal delivery modes.
+ type SignalDeliveryMode int
+ 
+diff --git a/runsc/cli/maincli/maincli.go b/runsc/cli/maincli/maincli.go
+index c894f4e..9175e77 100644
+--- a/runsc/cli/maincli/maincli.go
++++ b/runsc/cli/maincli/maincli.go
+@@ -62,12 +62,13 @@ func commands() (map[util.SubCommand]string, []subcommands.Command) {
+ 		new(cmd.Wait):       userGroup,
+ 
+ 		// Non-OCI user-facing runsc commands.
+-		new(cmd.Do):           userGroup,
+-		new(cmd.FSCheckpoint): userGroup,
+-		new(cmd.PortForward):  userGroup,
+-		new(cmd.Read):         userGroup,
+-		new(cmd.SandboxExec):  userGroup,
+-		new(cmd.Tar):          userGroup,
++		new(cmd.Do):                   userGroup,
++		new(cmd.FSCheckpoint):         userGroup,
++		new(cmd.MemoryAdmissionLimit): userGroup,
++		new(cmd.PortForward):          userGroup,
++		new(cmd.Read):                 userGroup,
++		new(cmd.SandboxExec):          userGroup,
++		new(cmd.Tar):                  userGroup,
+ 
+ 		// Helpers.
+ 		new(cmd.Install):     helperGroup,
+diff --git a/runsc/cmd/memory_admission_limit.go b/runsc/cmd/memory_admission_limit.go
+new file mode 100644
+index 0000000..dea51c7
+--- /dev/null
++++ b/runsc/cmd/memory_admission_limit.go
+@@ -0,0 +1,66 @@
++package cmd
++
++import (
++	"context"
++	"fmt"
++	"strconv"
++
++	"github.com/google/subcommands"
++	specs "github.com/opencontainers/runtime-spec/specs-go"
++	"gvisor.dev/gvisor/runsc/cmd/util"
++	"gvisor.dev/gvisor/runsc/config"
++	"gvisor.dev/gvisor/runsc/container"
++	"gvisor.dev/gvisor/runsc/flag"
++)
++
++type MemoryAdmissionLimit struct {
++	containerLoader
++}
++
++func (*MemoryAdmissionLimit) Name() string { return "memory-admission-limit" }
++
++func (*MemoryAdmissionLimit) Synopsis() string {
++	return "reads or sets the sandbox backing memory limit"
++}
++
++func (*MemoryAdmissionLimit) Usage() string { return "memory-admission-limit <container-id> [bytes]\n" }
++
++func (*MemoryAdmissionLimit) SetFlags(*flag.FlagSet) {}
++
++func (m *MemoryAdmissionLimit) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
++	c, err := m.loadContainer(conf, f, container.LoadOpts{})
++	if err != nil {
++		return "", nil, err
++	}
++	return c.ID, c.Spec, nil
++}
++
++func (m *MemoryAdmissionLimit) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
++	if f.NArg() < 1 || f.NArg() > 2 {
++		f.Usage()
++		return subcommands.ExitUsageError
++	}
++	var limit *uint64
++	if f.NArg() == 2 {
++		n, err := strconv.ParseUint(f.Arg(1), 10, 64)
++		if err != nil {
++			util.Fatalf("invalid memory admission limit: %v", err)
++		}
++		limit = &n
++	}
++	c, err := m.loadContainer(args[0].(*config.Config), f, container.LoadOpts{})
++	if err != nil {
++		util.Fatalf("loading container: %v", err)
++	}
++	if err := c.CheckSandboxRunning(); err != nil {
++		util.Fatalf("%v", err)
++	}
++	status, err := c.Sandbox.MemoryAdmissionLimit(c.ID, limit)
++	if err != nil {
++		util.Fatalf("memory admission limit: %v", err)
++	}
++	if limit == nil {
++		fmt.Printf("limit=%d charged=%d oom_kills=%d\n", status.Limit, status.Charged, status.OOMKills)
++	}
++	return subcommands.ExitSuccess
++}
+diff --git a/runsc/config/config.go b/runsc/config/config.go
+index 85c295d..8f641b7 100644
+--- a/runsc/config/config.go
++++ b/runsc/config/config.go
+@@ -403,6 +403,9 @@ type Config struct {
+ 	// AppHugePages enables support for application huge pages.
+ 	AppHugePages bool `flag:"app-huge-pages"`
+ 
++	// MemoryAdmissionLimit is the sandbox's backing memory limit in bytes.
++	MemoryAdmissionLimit uint64 `flag:"memory-admission-limit"`
++
+ 	// NVProxy enables support for Nvidia GPUs.
+ 	NVProxy bool `flag:"nvproxy"`
+ 
+diff --git a/runsc/config/flags.go b/runsc/config/flags.go
+index 4e02946..895cbca 100644
+--- a/runsc/config/flags.go
++++ b/runsc/config/flags.go
+@@ -144,6 +144,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
+ 
+ 	// Flags that control sandbox runtime behavior: MM related.
+ 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
++	flagSet.Uint64("memory-admission-limit", 0, "sandbox backing memory limit in bytes (0 disables the limit)")
+ 
+ 	// Flags that control sandbox runtime behavior: FS related.
+ 	flagSet.Var(fileAccessTypePtr(FileAccessExclusive), "file-access", "specifies which filesystem validation to use for the root mount: exclusive (default), shared.")
+diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index 0311368..ee04a48 100644
+--- a/runsc/sandbox/sandbox.go
++++ b/runsc/sandbox/sandbox.go
+@@ -2143,6 +2143,13 @@ func (s *Sandbox) SignalContainer(cid string, sig unix.Signal, all bool) error {
+ 	return nil
+ }
+ 
++func (s *Sandbox) MemoryAdmissionLimit(cid string, limit *uint64) (sentryapi.MemoryAdmissionStatus, error) {
++	args := sentryapi.MemoryAdmissionArgs{CID: cid, Limit: limit}
++	var status sentryapi.MemoryAdmissionStatus
++	err := s.call(sentryapi.ContMgrMemoryAdmissionLimit, &args, &status)
++	return status, err
++}
++
+ // SignalProcess sends the signal to a particular process in the container. If
+ // fgProcess is true, then the signal is sent to the foreground process group
+ // in the same session that PID belongs to. This is only valid if the process
