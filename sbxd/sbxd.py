@@ -1080,7 +1080,11 @@ class Sandbox:
         panic = ["--panic-log=" + os.path.join(self.d, "runsc-panic.log")] if a and a[0] == "run" else []
         nv = ["--nvproxy"] + SRV.nvproxy_flags if m.get("gpus") else []
         plat = platform_flags(SRV.a.platform, bool(m.get("gpus")))
-        return [SRV.runsc] + rootless + debug + panic + nv + plat + ["--ignore-cgroups"] + net + [
+        # the sentry's own memory limit (patches/memory-admission.patch), fixed at boot; memenforce.py keeps it in step
+        # with <job dir>/mem_limit afterwards
+        admit = (["--memory-admission-limit=%d" % SRV.admission_bytes(m["memory"])]
+                 if SRV.admission and a and a[0] == "run" else [])
+        return [SRV.runsc] + rootless + debug + panic + nv + plat + admit + ["--ignore-cgroups"] + net + [
                 "--overlay2=root:dir=%s,size=%dm" % (os.path.join(self.d, "upper"), layer_mb(m)),
                 "--root=" + self.state_dir] + list(a)
 
@@ -2114,6 +2118,15 @@ def layer_mb(m):
 
 # ---------------------------------------------------------------- server state
 
+def runsc_has_admission(runsc):
+    """Whether this runsc carries patches/memory-admission.patch (its global flags list --memory-admission-limit)."""
+    try:
+        r = subprocess.run([runsc, "flags"], capture_output=True, text=True, timeout=30)
+        return "memory-admission-limit" in r.stdout + r.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 class Server:
     def __init__(self, a):
         self.a = a
@@ -2163,6 +2176,7 @@ class Server:
         self.gpu_type = (a.gpu_type or gpu.query_type()) if self.gpu_devices else ""
         self.gpu_libs, self.gpu_tools = gpu.driver_files() if self.gpu_devices else ({}, {})
         self.nvproxy_flags = a.nvproxy_flags.split()
+        self.admission = a.mem_limit == "on" and runsc_has_admission(a.runsc)
         self.lock = threading.Lock()
         self.sandboxes = {}
         self.starting = 0
@@ -2206,6 +2220,7 @@ class Server:
                 "max_sandboxes": self.a.max_sandboxes, "loadavg": open("/proc/loadavg").read().split()[:3],
                 "warming": {k: v for k, v in self.warming.items() if k != "t0"} if self.warming else None,
                 "prebuilt": self.prebuilt, "draining": self.draining, "platform": self.a.platform,
+                "memory_admission": self.admission,
                 "platform_resolved": self.platform_resolved, "platform_fallback": self.platform_fallback}
 
     def pick_cpus(self, n, pool=None):
@@ -2561,13 +2576,25 @@ class Server:
             THREADS.done("sampler", clean)
             time.sleep(max(0.5, self.a.sample_sec - (now() - t)) + THREADS.backoff("sampler"))
 
+    def admission_bytes(self, memory_gb):
+        """The sentry limit for a sandbox of memory_gb: the limit memenforce.py holds it to (declared memory x the
+        factor in force) less the rest charge it adds, so both count the same bytes; 0 (off) while the limit is off."""
+        try:
+            v = open(os.path.join(self.job_dir, "mem_limit")).read().strip()
+            factor = None if v == "off" else float(v)
+        except (OSError, ValueError):
+            factor = self.a.mem_limit_factor
+        if factor is None:
+            return 0
+        return max(0, int(float(memory_gb) * (1 << 30) * factor) - int(self.a.mem_rest_charge_mb * (1 << 20)))
+
     def run_enforcer(self):
         """memenforce.py, the per-sandbox memory limit, as its own process (a thread here was starved by the daemon's
         load, see that file), restarted if it exits; started from here so it shares this daemon's user namespace.
         Thread (THREADS "enforcer"): a failure to start it, or a child that exits within 30 s, waits longer before the
         next start (THREADS.backoff); /v1/health shows the running child's pid."""
         args = ["--factor", str(self.a.mem_limit_factor), "--rest-charge-mb", str(self.a.mem_rest_charge_mb)] + \
-            (["--off"] if self.a.mem_limit == "off" else [])
+            (["--off"] if self.a.mem_limit == "off" else []) + (["--admission"] if self.admission else [])
         log = os.path.join(self.job_dir, "memenforce.jsonl")
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memenforce.py")
         while True:

@@ -28,7 +28,8 @@ W = tempfile.mkdtemp(prefix="platform-test-")
 
 def argv(platform, gpus=0):
     """The argv Sandbox.R builds for `runsc run` under a daemon started with --platform <platform>."""
-    sbxd.SRV = types.SimpleNamespace(runsc="runsc", job_dir=W, nvproxy_flags=[], a=types.SimpleNamespace(platform=platform))
+    sbxd.SRV = types.SimpleNamespace(runsc="runsc", job_dir=W, nvproxy_flags=[], admission=False,
+                                     a=types.SimpleNamespace(platform=platform))
     sb = types.SimpleNamespace(meta={"disk_gb": 10, "gpus": gpus, "net_mode": "private"}, d=W, state_dir=W,
                                np_sock=lambda: os.path.join(W, "np.sock"))
     return sbxd.Sandbox.R(sb, "run", "--bundle", W, "cid")

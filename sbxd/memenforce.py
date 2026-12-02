@@ -37,6 +37,13 @@ read in a 1 GiB sandbox with a sleeping bystander: dd killed in 36, no other pro
 p90 36 ms after the limit; the scan-script enforcer this replaced: dd killed in 28, a bystander (sleep, bash,
 timeout) killed 22 times.
 
+With --admission (sbxd passes it when its runsc carries patches/memory-admission.patch), the sentry itself holds the
+sandbox's memory files to memory_gb GiB x factor minus --rest-charge-mb: a page that does not fit is not handed out,
+and the sentry SIGKILLs the largest process before the allocator runs on, so a fast allocator never gets past the
+limit. This process keeps that limit in step with the factor and "off" (`runsc memory-admission-limit <cid> <bytes>`,
+every 5 s while it differs from what the sentry holds), reads back the sentry's kills (sentry_oom_kills), and the
+polling above stays as the second line, catching whatever the sentry does not account.
+
 Backstop: a sandbox past HARD_FACTOR x limit + HARD_EXTRA (it kept growing while the kill was in flight or the
 victim was dying, or the kill took the wrong process) gets its busiest process (most CPU time in the `runsc ps`
 table, never PID 1) SIGKILLed from outside with `runsc kill --pid`, one attempt at a time, at most once a second, while
@@ -54,10 +61,11 @@ with it. The kill is recorded as sandbox_kill in enforce_state.json, and sbxd re
 Input: <job dir>/sbx/<id>/enforce.json, written by sbxd when a sandbox starts or is adopted:
   {"id", "memory_gb", "state_dir", "runsc": [runsc and its global flags], "cid"}.
 Output: <id>/enforce_state.json (mem_enforced_bytes, mem_enforced_peak_bytes, oom_kills, hard_kills, sandbox_kills,
-sandbox_kill: {t, used_mb, limit_mb, why, pids} of the whole-sandbox kill), rewritten when it changes (at most once a
+sandbox_kill: {t, used_mb, limit_mb, why, pids} of the whole-sandbox kill, and with --admission sentry_oom_kills and
+admission_limit_bytes), rewritten when it changes (at most once a
 second), which sbxd reads for its records; events as JSON lines in --log.
 Control: <job dir>/mem_limit, "off" or a factor (read every 5 s).
-usage: memenforce.py --job-dir D --log F [--factor 1.0] [--rest-charge-mb 36] [--off]
+usage: memenforce.py --job-dir D --log F [--factor 1.0] [--rest-charge-mb 36] [--off] [--admission]
 """
 import argparse, collections, json, os, signal, subprocess, threading, time, traceback
 
@@ -89,6 +97,7 @@ ap.add_argument("--job-dir", required=True)
 ap.add_argument("--log", required=True)
 ap.add_argument("--factor", type=float, default=1.0)
 ap.add_argument("--off", action="store_true")
+ap.add_argument("--admission", action="store_true")
 # a cgroup sandbox's memory.current at rest (measured ~36 MiB on a hosted backend) minus gVisor's files at rest (~0.5 MiB)
 ap.add_argument("--rest-charge-mb", type=float, default=36)
 a = SBX = REST_CHARGE = None  # set in __main__ (the module imports without them for tests/memenforce_test.py)
@@ -160,11 +169,14 @@ class Sb:
         self.hist = collections.deque(maxlen=32)  # (time, charge) of the main loop's last passes (charge_rising)
         self.timing = None  # (call, pid, seconds) of the last choice, logged with a kill that came to nothing
         self.written = None
+        self.admit_set = None  # the sentry's admission limit as last set or read back (None: not known yet)
+        self.sentry_oom_kills, self.admit_busy = 0, False
         st = self.read_state()
         if st:  # a restarted enforcer keeps the counts
             self.peak, self.oom_kills = st.get("mem_enforced_peak_bytes", 0), st.get("oom_kills", 0)
             self.hard_kills = st.get("hard_kills", 0)
             self.sandbox_kills, self.sandbox_kill = st.get("sandbox_kills", 0), st.get("sandbox_kill")
+            self.sentry_oom_kills = st.get("sentry_oom_kills", 0)
 
     def read_state(self):
         try:
@@ -175,6 +187,8 @@ class Sb:
     def write_state(self):
         st = {"mem_enforced_bytes": self.used, "mem_enforced_peak_bytes": self.peak, "oom_kills": self.oom_kills,
               "hard_kills": self.hard_kills, "sandbox_kills": self.sandbox_kills, "sandbox_kill": self.sandbox_kill}
+        if a.admission:
+            st.update(sentry_oom_kills=self.sentry_oom_kills, admission_limit_bytes=self.admit_set)
         if st == self.written:
             return
         try:
@@ -195,6 +209,30 @@ class Sb:
         except Exception:
             setattr(self, flag, False)
             raise
+
+    def admit_sync(self, want):
+        """Set the sentry's admission limit to `want` bytes (0: off) where it differs, then read back its limit and
+        kills (`limit=<n> charged=<n> oom_kills=<n>`). A failed call is logged and retried at the next control tick."""
+        try:
+            cid = self.spec["cid"]
+            if want != self.admit_set:
+                r = self.runsc("memory-admission-limit", cid, str(want), timeout=10)
+                if r.returncode != 0:
+                    raise RuntimeError("set rc %s: %s" % (r.returncode, r.stderr[-200:]))
+            r = self.runsc("memory-admission-limit", cid, timeout=10)
+            if r.returncode != 0:
+                raise RuntimeError("read rc %s: %s" % (r.returncode, r.stderr[-200:]))
+            f = dict(kv.split("=", 1) for kv in r.stdout.split() if "=" in kv)
+            self.admit_set = int(f["limit"])
+            kills = int(f["oom_kills"])
+            if kills > self.sentry_oom_kills:
+                LOG("sentry_oom", id=cid, kills=kills - self.sentry_oom_kills, limit=self.admit_set,
+                    charged=int(f["charged"]))
+            self.sentry_oom_kills = max(self.sentry_oom_kills, kills)
+        except Exception:
+            log_error("admission", id=self.spec.get("cid"))
+        finally:
+            self.admit_busy = False
 
     def runsc(self, *args, timeout=30):
         """runsc with the sandbox's flags. Reads and ps (not kill) are tracked in self.reads, so that a kill can end
@@ -689,6 +727,11 @@ def main():
                     off, factor = (True, factor) if v == "off" else (False, float(v))
                 except (OSError, ValueError):
                     factor, off = a.factor, a.off
+                if a.admission:
+                    for s in list(sbs.values()):
+                        if s.sentry and not s.admit_busy:
+                            want = 0 if off else max(0, int(float(s.spec["memory_gb"]) * GB * factor) - REST_CHARGE)
+                            s.spawn("admit_busy", s.admit_sync, want)
             if t - t_scan > 0.5:  # new and removed sandboxes
                 t_scan = t
                 try:
