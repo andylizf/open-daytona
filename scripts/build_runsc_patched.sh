@@ -37,13 +37,13 @@ commit=2b28ba4fface1d0ee0136c84da507d93c91e41e1   # go branch: "Merge release-20
 release=20261123.0                                  # the upstream release whose C sidecars ship alongside
 # Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
 # gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
-label=release-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit8
+label=release-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit9
 patches="devpts-isig-pending-line.patch:d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
 cow-break-page-granular.patch:a66bb575a5fe1f43ca80c673b6b796091a6fc4a8a5d5447a35dd7f4818a98933
 recycle-small-waste.patch:149b164a98f9352ea65f74f80a17c8f91adf3fcddf4a22cb6e11da230f743d6c
 read-through-host-mapping.patch:6d6a962688b6130b305ae89963f9a83047315f552cb4f229ae67291194ccf83e
 segv-maperr-unmapped.patch:63da74ab7e0d9413134a1bc86cc0c66ff5fd26de0dbe112494b9537dfbe104f4
-memory-admission.patch:dada039abf9f6db67e26b2223de7e4c0094746fcf21659fd32431724ad89d12c"   # segv: carried until gvisor/gvisor#17866 merges
+memory-admission.patch:9de3a64bb1c7f68d2628ceece9bb59b326215cb08ad8e6fead98f28412a85734"   # segv: carried until gvisor/gvisor#17866 merges
 work=$root/tmp/runsc-build
 src=$work/gvisor
 stage=$work/stage-$arch
