@@ -243,6 +243,6 @@ If you use open-daytona in your research, please cite it ([CITATION.cff](CITATIO
 ## License
 
 Apache-2.0 ([LICENSE](LICENSE)). gVisor, also Apache-2.0, is not in the source tree. `sbxd/install_runsc.sh` fetches
-`runsc` from this repository's release, built from gVisor's source plus the five patches in `patches/`, and
+`runsc` from this repository's release, built from gVisor's source plus the six patches in `patches/`, and
 checks it against a SHA-256 pinned in the script. With `--upstream` it fetches gVisor's own release and checks its
 published SHA-512.

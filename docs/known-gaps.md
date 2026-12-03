@@ -23,14 +23,17 @@ it gets up to 4 cores when they are idle. Admission keeps the pool at no fewer t
 
 ## Memory limit is polled
 
-The polling memory limit can overshoot by about 8% before the kill lands. Fork-heavy work held several times its
-Linux memory under upstream gVisor, which copies 2 MiB on every copy-on-write break; the default x86_64 runsc copies
+With the default x86_64 runsc the sentry holds each sandbox to its limit itself and committed memory does not
+overshoot ([design](design.md#memory)). With `--upstream`, and always on aarch64, only the polling limit is left, and
+the rest of this section applies: it can overshoot by about 8% before the kill lands.
+
+Fork-heavy work held several times its Linux memory under upstream gVisor, which copies 2 MiB on every copy-on-write break; the default x86_64 runsc copies
 only the written pages, as Linux does, and holds forked workers to about their Linux memory, at the cost of more page
 faults when children write most of what they inherited ([design](design.md#memory)). With `--upstream`, and always on
 aarch64, the gap remains.
 
-A process that fills fresh memory in one large system call and ends right after it can finish before it is killed.
-Measured on one 16-core cluster node: dd reading 1.5 GiB from /dev/zero in a single read() at about 1.6 GB/s into a
+Under the polling limit alone, a process that fills fresh memory in one large system call and ends right after it can
+finish before it is killed. Measured on one 16-core cluster node: dd reading 1.5 GiB from /dev/zero in a single read() at about 1.6 GB/s into a
 1 GiB sandbox exited 0 in 5 of 82 trials (it was killed, rc 137, in the other 77); dd's 6 GiB read into 4 GiB and
 python writing 6 GiB by page faults into 4 GiB were killed every time (more than 50 trials each). While a process sits
 in such a call, a status read of the sandbox's processes stalls until the call lets go, and the sandbox's other control
@@ -70,7 +73,7 @@ C-c behind an unread terminal line: upstream gVisor raises no SIGINT for C-c onc
 unread on a tty (keys sent to a tmux pane while a command runs). The fix is proposed as
 [gvisor/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062). Until gVisor merges it, `install_runsc.sh`
 installs a runsc built with it on x86_64
-([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1); rebuild with
+([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit1); rebuild with
 `scripts/build_runsc_patched.sh`). With `--upstream`, and always on aarch64, the gap remains; from an exec,
 `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground process group works around it.
 

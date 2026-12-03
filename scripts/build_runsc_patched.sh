@@ -37,7 +37,7 @@ commit=2b28ba4fface1d0ee0136c84da507d93c91e41e1   # go branch: "Merge release-20
 release=20261123.0                                  # the upstream release whose C sidecars ship alongside
 # Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
 # gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
-label=release-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit9
+label=release-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit1
 patches="devpts-isig-pending-line.patch:d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
 cow-break-page-granular.patch:a66bb575a5fe1f43ca80c673b6b796091a6fc4a8a5d5447a35dd7f4818a98933
 recycle-small-waste.patch:149b164a98f9352ea65f74f80a17c8f91adf3fcddf4a22cb6e11da230f743d6c

@@ -15,18 +15,19 @@ gVisor (runsc), Apache License 2.0
 Files: _bin/runsc, _bin/gvisor-bin/*. License text: _bin/licenses/gvisor-LICENSE.
 Upstream: https://github.com/google/gvisor, commit 2b28ba4fface1d0ee0136c84da507d93c91e41e1 on its `go` branch
 ("Merge release-20261123.0-62-gd6f0d4762").
-Modified by the open-daytona authors with five patches, which are in this repository's patches/ directory and in the
+Modified by the open-daytona authors with six patches, which are in this repository's patches/ directory and in the
 wheel under _bin/source/gvisor-patches/:
   devpts-isig-pending-line.patch      (proposed upstream as https://github.com/gvisor/gvisor/pull/18062)
   cow-break-page-granular.patch
   recycle-small-waste.patch
   read-through-host-mapping.patch
   segv-maperr-unmapped.patch          (upstream https://github.com/gvisor/gvisor/pull/17866 by Peter Stenger, not yet merged)
+  memory-admission.patch
 runsc and its Go sidecars (gvisor_sentry, runsc-netgofer, runsc-metric-server, checkpointgofer) are built from that
 commit with the patches applied by scripts/build_runsc_patched.sh; the C sidecars (gvisor-proc-umounter,
 gvisor-sentry-prewarmer, runsc-fd-parking) are taken unchanged from gVisor's release 20261123.0. The binaries are the
-release asset runsc-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1 of https://github.com/andylizf/open-daytona,
-tarball sha256 8676704c59748cc392d76697c1f9e181578eee39d707a28ecf0bebc3fa9ed32b. The Go binaries also contain the Go
+release asset runsc-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit1 of https://github.com/andylizf/open-daytona,
+tarball sha256 ef01af524062bc6a587b3c975dd8c8722d738ddef352c7c84c062fc711133ae5. The Go binaries also contain the Go
 standard library and the Go modules listed in gVisor's go.mod at that commit, each under its own license.
 
 BusyBox 1.35.0, GNU General Public License version 2

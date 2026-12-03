@@ -185,8 +185,38 @@ Admission control refuses a create (503; the gateway tries another node) when
 `max(sum charged, job cgroup non-file memory) + reserve + 128 MB per starting sandbox` would exceed the node's
 allocation (`--mem-gb`). The reserve is `--reserve-gb`, by default the larger of 8 GB and 5% of the allocation.
 
-The per-sandbox limit is `memenforce.py`, a process of its own. It mimics a cgroup `memory.max` with no swap under the
-kernel OOM killer:
+The per-sandbox limit has two layers. With the default x86_64 runsc, which carries `patches/memory-admission.patch`,
+the sentry enforces it itself, as a cgroup `memory.max` with no swap under the kernel OOM killer would:
+
+- The daemon starts each sandbox with `--memory-admission-limit` set to its declared memory times the limit factor
+  (`--mem-limit-factor`, 1.0 by default, overridden while running by `<job dir>/mem_limit`), less `--mem-rest-charge-mb`
+  (36 MiB, which the polling layer below adds back), when its runsc lists that flag; `/v1/health` reports
+  `memory_admission`. A backing page of the sentry's memory files is charged before it can be written or mapped, once
+  per file offset however many mappings or forks share it; the charge returns when the page is really released.
+  Committed memory never exceeds the limit.
+- An operation that needs new pages reserves room under the limit before it takes any lock, and waits there when there
+  is none: at a page fault's entry, before each window of a large copy or `/dev/zero` read, before an `execve` loads its
+  image, before platform setup. Elsewhere a page that does not fit fails the operation (ENOMEM, or the bytes done so
+  far). A fault reserves the whole batch that the path taken with no limit set would map, and falls back to one page
+  near the limit, so a fault far from the limit costs what it costs without one: writing 2 GiB page by page in a 4 GiB
+  sandbox took 1.709 s with the limit on and 1.704 s with it off on systrap, 1.680 s and 1.756 s on KVM.
+- When the sandbox has no room left under its limit, one coordinator per sandbox reclaims freed pages, then SIGKILLs the
+  thread group with the largest RSS weighted by `oom_score_adj` (never PID 1 while another candidate exists, never adj
+  -1000, never a group sharing its address space with one of those), together with every group sharing its address
+  space, and waits for the memory to come back; a victim whose exit returns nothing is skipped and another chosen. With
+  nobody left to kill, a system call gets ENOMEM and a page fault waits, killably, as Linux retries a fault after a
+  memcg OOM.
+- An ordinary signal does not end these waits; SIGKILL, or the task being stopped (as for a checkpoint), does.
+- Measured on cluster nodes, on systrap and on KVM: 1000 runs in a row, in one 1 GiB sandbox, of dd's single 1.5 GiB
+  read from /dev/zero were all killed, a sleeping process in the same sandbox stayed alive, and a 600 MB allocation in
+  it succeeded afterwards.
+- `memenforce.py` keeps the sentry's limit in step with `<job dir>/mem_limit` (`runsc memory-admission-limit <cid>
+  [<bytes>]`, every 5 s) and reads back its kills (`sentry_oom_kills` in `enforce_state.json`).
+
+The second layer, and the only one with a runsc without the patch (`--upstream`, aarch64), is the polling in
+`memenforce.py`, a process of its own. With the patch it keeps polling; since the sentry holds the files' committed
+bytes under its limit and the polling limit is that plus the rest charge, its kill fires only if the files' committed
+bytes ever pass what the sentry charged, and its backstops below still apply. It mimics the same `memory.max`:
 
 - Every 50 ms it compares the sandbox's committed gVisor memory plus `--mem-rest-charge-mb` (36 MiB, what a
   cgroup-based sandbox is charged at rest) with the declared `memory` GiB.
@@ -218,10 +248,11 @@ kernel OOM killer:
   processes), which needs nothing from a sandbox too far gone to answer its own control calls. The daemon reports the
   sandbox lost with cause oom.
 
-Because the limit is polled, a fast allocator can overshoot by about 8% before the kill lands. Page cache is not
-counted. A process that fills fresh memory in one large system call can end before the kill (dd's single 1.5 GiB read
-at 1.6 GB/s into 1 GiB: 5 of 82 trials): its status reads stall the victim choice while it runs. It then ends with
-rc 0 and nothing else is killed; [known gaps](known-gaps.md#memory-limit-is-polled) has the numbers.
+Without the sentry's limit, because the limit is polled, a fast allocator can overshoot by about 8% before the kill
+lands, and a process that fills fresh memory in one large system call can end before the kill (dd's single 1.5 GiB
+read at 1.6 GB/s into 1 GiB: 5 of 82 trials): its status reads stall the victim choice while it runs. It then ends
+with rc 0 and nothing else is killed; [known gaps](known-gaps.md#memory-limit-is-polled) has the numbers. Page cache
+is not counted by either layer.
 
 Forked workers. Upstream gVisor breaks copy-on-write by copying the 2 MiB-aligned range around a written page, to
 save faults. After `fork()`, a child that writes a little of a large inherited heap (CPython does, updating reference
@@ -236,7 +267,7 @@ carries `patches/cow-break-page-granular.patch`, which copies only the pages wri
 
 The cost is a fault per written page: with 8 children writing every page of a 512 MiB inherited heap, their writes
 took 14.5 s patched against 3.5 s upstream and 1.7 s natively; `count-dataset-tokens` ran in 23.5 s and 23.8 s
-patched against 19.6 s and 19.7 s upstream. `install_runsc.sh --upstream` keeps upstream's behaviour. `set_mem_limit.sh` changes the factor or turns the limit
+patched against 19.6 s and 19.7 s upstream. `install_runsc.sh --upstream` keeps upstream's behavior. `set_mem_limit.sh` changes the factor or turns the limit
 off on running pilots.
 
 Small mappings. A program that maps a few pages, writes them and unmaps them in a loop (CPython 3.11+ does it for
