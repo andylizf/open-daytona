@@ -14,7 +14,8 @@ What it enforces on every request, whatever the client sends:
 - A create is rebuilt from the fields this front knows, so a field the inner layers would read cannot slip through:
   cpu, memory, disk and the hard TTL within the per-sandbox caps (over a cap: 400 naming the cap), the idle TTL at most
   the hard TTL, the admission-queue wait at most queue_sec, labels without the reserved open-daytona.* prefix plus the
-  front's owner labels. network_block_all is passed on when the client asks; otherwise the pool's daemons give the
+  front's owner labels and open-daytona.docker=0 (no Docker-in-Docker, whatever the image). network_block_all is
+  passed on when the client asks; otherwise the pool's daemons give the
   sandbox egress to their allowlisted package hosts only (sbxd --net-mode egress), which no request can change.
 - Images: any registry image or Dockerfile, unless `image_allowlist` is set. An image no live node has cached costs a
   pull: per user `new_images_per_day`, and for the whole trial `pulls_per_hour`. A Dockerfile is at most
@@ -48,6 +49,9 @@ TRIAL = "open-daytona.trial"         # label: on every trial sandbox ("1"), what
 CREATE = "open-daytona.trial-create"  # label: a token per create, so the caps count a create once whether the pool
                                       # lists it yet or it is still in flight here
 RESERVED = "open-daytona."           # label prefix clients may not set (the inner layers use it too)
+# the inner Daytona layers' docker-mode label (daytona_compat.DOCKER_LABEL), set to "0" on every trial create: a DinD
+# image runs as a plain sandbox, so no trial sandbox gets Docker-in-Docker or a /var/lib/docker beyond max_disk_gb
+NO_DOCKER = ("open-daytona.docker", "0")
 SEG = re.compile(r"^[A-Za-z0-9._~-]{1,200}$")
 DEFAULTS = {
     "bind": "127.0.0.1", "port": 8800,
@@ -391,7 +395,7 @@ def count_sandboxes(items, inflight, uid):
 
 
 def _owner_labels(labels, user):
-    return dict(labels, **{OWNER: str(user["id"]), TRIAL: "1"})
+    return dict(labels, **{OWNER: str(user["id"]), TRIAL: "1", NO_DOCKER[0]: NO_DOCKER[1]})
 
 
 def from_refs(dockerfile):
@@ -553,7 +557,7 @@ def rewrite(obj, user, toolbox_url, owned_only=False):
             if k in ("toolboxProxyUrl", "toolbox_proxy_url") and isinstance(v, str):
                 v = toolbox_url
             elif k == "labels" and isinstance(v, dict):
-                v = {a: b for a, b in v.items() if not a.startswith(RESERVED + "trial")}
+                v = {a: b for a, b in v.items() if not a.startswith(RESERVED + "trial") and a != NO_DOCKER[0]}
             elif k in ("items", "sandboxes") and isinstance(v, list):
                 v = rewrite(v, user, toolbox_url, owned_only)
             else:

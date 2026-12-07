@@ -8,7 +8,7 @@ API (every request carries `Authorization: Bearer <token>`; JSON unless noted):
   GET    /v1/health                         node, job, capacity (memory as the host is charged for it), counts
   POST   /v1/sandboxes                      {image|dockerfile(+build_context), cpu, memory, disk_gb, labels,
                                              network_block_all, idle_ttl_sec, ttl_sec, request_id, workdir,
-                                             gpu, gpu_type, shm_mb}
+                                             gpu, gpu_type, shm_mb, docker, docker_disk_gb}
                                             -> {id, workdir, image_key, build_secs, start_secs, cached}
   GET    /v1/sandboxes[?label=k=v]          list
   DELETE /v1/sandboxes?label=k=v            delete every sandbox carrying that label
@@ -48,8 +48,15 @@ GPUs (gpu.py): a create with gpu=N gets N of this daemon's GPUs to itself (the d
 job, its allocation) and runs under `runsc --nvproxy`, with the host driver's libraries bound in; gpu_type, a type
 name or list of them, must include this node's type (--gpu-type, else from nvidia-smi). A GPU sandbox cannot be
 stopped (gVisor's checkpoint does not cover nvproxy). /dev/shm is 64 MiB as Docker gives it, or shm_mb.
-An exec is `runsc exec` of `timeout -s TERM -k 10s <t>s [env K=V..] [runuser -u <user> --] bash -c <reader>` with the
-command text on stdin (never in an argv, so a `pkill -f` in it cannot match its own shell); rc 124 = timed out.
+An exec is `runsc exec` of `timeout -s TERM -k 10s <t>s [env K=V..] [runuser -u <user> --] bash -c <reader>` (sh where
+the image has no bash) with the command text on stdin (never in an argv, so a `pkill -f` in it cannot match its own
+shell); rc 124 = timed out.
+docker=true (--net-mode private only): Docker-in-Docker. The sandbox gets every capability (inside the
+sentry; nothing on the host gains any), the sentry's own cgroupfs at /sys/fs/cgroup, `runsc --net-raw
+--allow-packet-socket-write`, and /var/lib/docker on a tmpfs whose memory is a file under <sbx>/varlib (disk, not the
+sandbox's memory; capped at docker_disk_gb). The image's own `dockerd-entrypoint.sh dockerd` then runs unchanged: it
+picks legacy iptables, the one gVisor implements, and dockerd sets up its own NAT and ip_forward (docs/design.md,
+"Docker-in-Docker").
 Python 3.9+, standard library only (3.11+ recommended, see SBX_PYTHON in main).
 """
 import argparse, base64, select, collections, hmac, http.server, json, os, re, shutil, signal, socket, socketserver, \
@@ -66,6 +73,13 @@ KILL_GRACE = 10
 DOCKER_CAPS = ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW",
                "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT",
                "CAP_KILL", "CAP_AUDIT_WRITE"]
+# docker=true: every capability, as `docker run --privileged` gives. They hold inside the sentry only.
+ALL_CAPS = DOCKER_CAPS + ["CAP_DAC_READ_SEARCH", "CAP_LINUX_IMMUTABLE", "CAP_NET_BROADCAST", "CAP_NET_ADMIN",
+                          "CAP_IPC_LOCK", "CAP_IPC_OWNER", "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_PTRACE",
+                          "CAP_SYS_PACCT", "CAP_SYS_ADMIN", "CAP_SYS_BOOT", "CAP_SYS_NICE", "CAP_SYS_RESOURCE",
+                          "CAP_SYS_TIME", "CAP_SYS_TTY_CONFIG", "CAP_LEASE", "CAP_AUDIT_CONTROL", "CAP_MAC_OVERRIDE",
+                          "CAP_MAC_ADMIN", "CAP_SYSLOG", "CAP_WAKE_ALARM", "CAP_BLOCK_SUSPEND", "CAP_AUDIT_READ",
+                          "CAP_PERFMON", "CAP_BPF", "CAP_CHECKPOINT_RESTORE"]
 TMP_PLACEHOLDER = ".sbx-keep"
 # --disk-reserve-mb: a file this size in the sandbox's layer, on top of disk_gb, that a file API write deletes when it
 # meets ENOSPC (Sandbox.put_file)
@@ -1079,12 +1093,16 @@ class Sandbox:
         # sandbox that dies says why without full debug logs
         panic = ["--panic-log=" + os.path.join(self.d, "runsc-panic.log")] if a and a[0] == "run" else []
         nv = ["--nvproxy"] + SRV.nvproxy_flags if m.get("gpus") else []
+        # docker=true: inner dockerd's bridges send gratuitous ARP/NA over packet sockets ("failed to advertise
+        # addresses" without it). What they write reaches only this sandbox's own netstack: the netgofer forwards TCP
+        # and UDP flows from host sockets and drops every other frame (docs/design.md, "Docker-in-Docker").
+        dk = ["--net-raw", "--allow-packet-socket-write"] if m.get("docker") else []
         plat = platform_flags(SRV.a.platform, bool(m.get("gpus")))
         # the sentry's own memory limit (patches/memory-admission.patch), fixed at boot; memenforce.py keeps it in step
         # with <job dir>/mem_limit afterwards
         admit = (["--memory-admission-limit=%d" % SRV.admission_bytes(m["memory"])]
                  if SRV.admission and a and a[0] == "run" else [])
-        return [SRV.runsc] + rootless + debug + panic + nv + plat + admit + ["--ignore-cgroups"] + net + [
+        return [SRV.runsc] + rootless + debug + panic + nv + plat + admit + dk + ["--ignore-cgroups"] + net + [
                 "--overlay2=root:dir=%s,size=%dm" % (os.path.join(self.d, "upper"), layer_mb(m)),
                 "--root=" + self.state_dir] + list(a)
 
@@ -1181,6 +1199,8 @@ class Sandbox:
         return {"id": self.id, "image_key": m["image_key"], "image": m.get("image"), "labels": m.get("labels") or {},
                 "cpu": m["cpu"], "memory_gb": m["memory"], "disk_gb": m["disk_gb"], "cpus": m.get("cpus"),
                 "gpu": len(m.get("gpus") or []), "gpu_type": m.get("gpu_type") if m.get("gpus") else None,
+                "docker": bool(m.get("docker")), "docker_disk_gb": m.get("docker_disk_gb") if m.get("docker") else None,
+                "docker_disk_used_bytes": self.docker_disk_used() if m.get("docker") else None,
                 "created": m["created"], "last_active": self.last_active, "workdir": m["workdir"],
                 "lost": self.lost, "stopped": bool(m.get("stopped")), "running_execs": self.running_execs,
                 "oom_kills": self.oom_kills,
@@ -1245,7 +1265,9 @@ class Sandbox:
         for dst, src, ro in m.get("extra_mounts") or ():
             c["mounts"].append({"destination": dst, "type": "bind", "source": src,
                                 "options": ["rbind", "ro" if ro else "rw"]})
-        if m.get("image_key"):  # task sandboxes; image-build sandboxes have none
+        if m.get("docker"):
+            self.docker_spec(c)
+        elif m.get("image_key"):  # task sandboxes; image-build sandboxes have none
             c["mounts"] = [x for x in c["mounts"] if not x["destination"].startswith("/sys/fs/cgroup")]
             c["mounts"].append({"destination": "/sys/fs/cgroup", "type": "bind", "source": self.cgroup_files(),
                                 "options": ["rbind", "ro"]})
@@ -1291,6 +1313,44 @@ class Sandbox:
             self.fill_reserve()
             self.phases["reserve"] = round(now() - t_p, 3)
         return round(now() - t0, 2)
+
+    def docker_spec(self, c):
+        """docker=true: the OCI spec changes for Docker-in-Docker, as `docker run --privileged` makes them, all inside
+        the sentry: every capability; no masked or read-only /proc paths and no seccomp filter (runsc's template has
+        none today; dropped here so none can creep in); the sentry's own cgroupfs (v1: cpu, cpuacct, cpuset, devices,
+        job, memory, pids) at /sys/fs/cgroup in place of the read-only cpu.max files (cgroup_files), so inner runc can
+        make and limit cgroups; and /var/lib/docker on a sentry tmpfs whose memory is the file
+        <sbx>/varlib/.gvisor.filestore.<id> (gVisor's pod mount hints, type=tmpfs share=container): inner overlay2
+        needs a tmpfs upper layer, and images written there go to disk instead of the sandbox's memory. The size cap
+        must be in the hint's options: a hinted mount is mounted with those, never the spec mount's
+        (runsc/boot/vfs.go mountSharedMaster)."""
+        m = self.meta
+        p = c["process"]
+        p["capabilities"] = {k: list(ALL_CAPS) for k in ("bounding", "effective", "permitted", "inheritable", "ambient")}
+        p["noNewPrivileges"] = False
+        p.pop("rlimits", None)  # the template's NOFILE 1024; dockerd and containerd set their own
+        for k in ("maskedPaths", "readonlyPaths", "seccomp"):
+            c["linux"].pop(k, None)
+        c["mounts"] = [x for x in c["mounts"] if not x["destination"].startswith("/sys/fs/cgroup")]
+        c["mounts"].append({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+                            "options": ["nosuid", "noexec", "nodev", "relatime", "rw"]})
+        src = os.path.join(self.d, "varlib")
+        os.makedirs(src, exist_ok=True)
+        c["mounts"].append({"destination": "/var/lib/docker", "type": "bind", "source": src, "options": ["rbind", "rw"]})
+        hint = "dev.gvisor.spec.mount.dockerlib."
+        c.setdefault("annotations", {}).update({
+            hint + "source": src, hint + "type": "tmpfs", hint + "share": "container",
+            hint + "options": "rw,size=%dm" % (int(m["docker_disk_gb"]) * 1024)})
+
+    def docker_disk_used(self):
+        """Bytes the /var/lib/docker filestore holds on the host now (it is sparse: allocated blocks, not its size)."""
+        tot = 0
+        try:
+            for e in os.scandir(os.path.join(self.d, "varlib")):
+                tot += e.stat(follow_symlinks=False).st_blocks * 512
+        except OSError:
+            pass
+        return tot
 
     def fill_reserve(self):
         """Write the disk reserve (disk_meta): disk_reserve_mb of zeros at DISK_RESERVE_PATH. The layer counts pages, so
@@ -1539,7 +1599,8 @@ class Sandbox:
     # exec -----------------------------------------------------------
     def exec_argv(self, user, env, timeout, cwd=None):
         m = self.meta
-        inner = ["bash", "-c", '_sbx_s=$(cat); exec </dev/null; set --; eval "unset _sbx_s; $_sbx_s"']
+        # sh where the image has no bash (meta["shell"], set at create): docker:*-dind and other Alpine images
+        inner = [m.get("shell") or "bash", "-c", '_sbx_s=$(cat); exec </dev/null; set --; eval "unset _sbx_s; $_sbx_s"']
         if user and user != "root":
             pre = ["runuser", "-u", user]
             if env:
@@ -2101,6 +2162,21 @@ def _owned_bytes(rootfs, owners):
     return tot
 
 
+# the PATH a container gets when its image sets none (Docker's default)
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def image_shell(rootfs, env):
+    """The shell commands run under (exec_argv): bash when an executable bash is on the image's PATH (its ENV, else
+    Docker's default) inside `rootfs`, symlinks followed inside it; else sh (Alpine, the docker:*-dind images)."""
+    for d in ((env or {}).get("PATH") or DEFAULT_PATH).split(":"):
+        if d.startswith("/"):
+            p = builder.inroot(rootfs, d.rstrip("/") + "/bash")
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return "bash"
+    return "sh"
+
+
 def disk_meta(img, disk_gb, reserve_mb):
     """A task sandbox's layer sizing (layer_mb). A hosted sandbox's disk quota counts only what the sandbox writes: a
     10 GiB sandbox shows 10 GiB free. Here the layer also takes the image's non-root files, which replaying their
@@ -2180,6 +2256,8 @@ class Server:
         self.lock = threading.Lock()
         self.sandboxes = {}
         self.starting = 0
+        self.docker_starting_gb = 0  # docker_disk_gb of the docker creates in progress (_create's disk check)
+        self.docker_stopping_bytes = 0  # checkpoint bytes reserved by docker stop() calls in progress
         self.requests = {}  # request_id -> sandbox id / Event while starting
         self.cg = job_cgroup_dir()
         self.cg_bytes = None
@@ -2220,8 +2298,47 @@ class Server:
                 "max_sandboxes": self.a.max_sandboxes, "loadavg": open("/proc/loadavg").read().split()[:3],
                 "warming": {k: v for k, v in self.warming.items() if k != "t0"} if self.warming else None,
                 "prebuilt": self.prebuilt, "draining": self.draining, "platform": self.a.platform,
-                "memory_admission": self.admission,
+                "memory_admission": self.admission, "net_mode": self.a.net_mode,
+                "docker": self.a.net_mode == "private",
+                **({"docker_disk_%s_gb" % k: int(v * 10 // GB) / 10 for k, v in self.docker_disk().items()}
+                   if self.a.net_mode == "private" else {}),
                 "platform_resolved": self.platform_resolved, "platform_fallback": self.platform_fallback}
+
+    def docker_disk(self):
+        """/var/lib/docker space on this node, bytes: max, the largest docker_disk_gb a create could ever get here (the
+        disk under the sandboxes less --min-free-gb, within --docker-disk-gb when set); avail, what a create can get
+        now (free disk less --min-free-gb, less what the docker sandboxes running or starting may still grow by;
+        within --docker-disk-gb less their caps when set). Never below 0."""
+        st = os.statvfs(self.sbx_root)
+        keep = self.a.min_free_gb * GB
+        docker = [sb for sb in list(self.sandboxes.values()) if sb.meta.get("docker")]
+        owed = self.docker_starting_gb * GB + sum(max(0, int(sb.meta["docker_disk_gb"]) * GB - sb.docker_disk_used())
+                                                  for sb in docker)
+        mx = st.f_blocks * st.f_frsize - keep
+        avail = st.f_bavail * st.f_frsize - keep - owed - self.docker_stopping_bytes
+        if self.a.docker_disk_gb:
+            committed = (self.docker_starting_gb + sum(int(sb.meta["docker_disk_gb"]) for sb in docker)) * GB
+            mx = min(mx, self.a.docker_disk_gb * GB)
+            avail = min(avail, self.a.docker_disk_gb * GB - committed)
+        return {"max": max(0, mx), "avail": max(0, avail)}
+
+    def check_create(self, body):
+        """The 400s a create gets before it takes a request_id, a slot or a queue place: types and combinations."""
+        if "docker" in body and not isinstance(body["docker"], bool):
+            raise ApiError(400, "docker must be true or false")
+        for k in ("disk_gb", "docker_disk_gb"):
+            v = body.get(k)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v <= 0):
+                raise ApiError(400, "%s must be a positive integer (GiB)" % k)
+        if body.get("docker"):
+            if self.a.net_mode != "private":
+                raise ApiError(400, "docker=true needs --net-mode private: this daemon runs --net-mode %s (host: the "
+                                    "sandbox would share the node's network; egress: not supported, inner containers "
+                                    "have no DNS and no proxy)" % self.a.net_mode)
+            if body.get("network_block_all"):
+                raise ApiError(400, "docker=true with network_block_all is not supported")
+            if body.get("gpu"):
+                raise ApiError(400, "docker=true with gpu is not supported")
 
     def pick_cpus(self, n, pool=None):
         pool = pool or self.cpus
@@ -2262,16 +2379,21 @@ class Server:
     # create ---------------------------------------------------------
     def create(self, body):
         body["_t_recv"] = now()  # when the request reached the daemon (create-path timing)
+        self.check_create(body)
         rid = body.get("request_id")
         if rid:
-            with self.lock:
-                prev = self.requests.get(rid)
-                if prev is None:
-                    self.requests[rid] = threading.Event()
-            if prev is not None:
+            while True:
+                with self.lock:
+                    prev = self.requests.get(rid)
+                    if prev is None:
+                        self.requests[rid] = threading.Event()
+                        break
+                    if isinstance(prev, str) and prev not in self.sandboxes:
+                        self.requests[rid] = threading.Event()
+                        break
                 if isinstance(prev, threading.Event):
                     prev.wait(1800)
-                    prev = self.requests.get(rid)
+                    continue
                 if isinstance(prev, str) and prev in self.sandboxes:
                     return dict(self.sandboxes[prev].describe(), replayed=True)
                 if isinstance(prev, dict):  # the first attempt failed: report the same error
@@ -2279,18 +2401,27 @@ class Server:
         try:
             out = self._create(body)
             if rid:
-                ev = self.requests.get(rid)
-                self.requests[rid] = out["id"]
+                with self.lock:
+                    ev = self.requests.get(rid)
+                    self.requests[rid] = out["id"]
                 if isinstance(ev, threading.Event):
                     ev.set()
             return out
         except ApiError as e:
             if rid:
-                ev = self.requests.get(rid)
-                if e.code == 503:
-                    self.requests.pop(rid, None)  # capacity refusals are retried elsewhere, never replayed
-                else:
-                    self.requests[rid] = {"code": e.code, "error": str(e)}
+                with self.lock:
+                    ev = self.requests.get(rid)
+                    if e.code == 503:
+                        self.requests.pop(rid, None)  # capacity refusals are retried elsewhere, never replayed
+                    else:
+                        self.requests[rid] = {"code": e.code, "error": str(e)}
+                if isinstance(ev, threading.Event):
+                    ev.set()
+            raise
+        except BaseException:  # anything else: the request_id is released, never left waiting on for 1800 s
+            if rid:
+                with self.lock:
+                    ev = self.requests.pop(rid, None)
                 if isinstance(ev, threading.Event):
                     ev.set()
             raise
@@ -2305,7 +2436,21 @@ class Server:
         cpu = int(body.get("cpu") or 1)
         mem = int(body.get("memory") or 2)
         disk = int(body.get("disk_gb") or 10)
+        docker = bool(body.get("docker"))
+        docker_gb = int(body.get("docker_disk_gb") or disk) if docker else 0
         with self.lock:
+            if docker:
+                # /var/lib/docker's filestore grows on the node's disk up to docker_gb (docker_disk): more than this node
+                # could ever give is a 400 (the gateway sends it elsewhere first), more than it can give now a 503
+                dd = self.docker_disk()
+                if docker_gb * GB > dd["max"]:
+                    raise ApiError(400, "docker_disk_gb %d is more than this node can give (%.1f GB: its disk under %s "
+                                        "less --min-free-gb%s)" % (docker_gb, dd["max"] / GB, self.sbx_root,
+                                                                   ", within --docker-disk-gb" if self.a.docker_disk_gb
+                                                                   else ""))
+                if docker_gb * GB > dd["avail"]:
+                    raise ApiError(503, "no disk: docker_disk_gb %d asked, %.1f GB available for /var/lib/docker" % (
+                        docker_gb, dd["avail"] / GB))
             cap = self.capacity()
             if len(self.sandboxes) + self.starting >= self.a.max_sandboxes:
                 raise ApiError(503, "no capacity: %d sandboxes (max %d)" % (len(self.sandboxes), self.a.max_sandboxes))
@@ -2313,6 +2458,7 @@ class Server:
                 raise ApiError(503, "no capacity: memory charged %.1f GB + reserve %.1f GB of %.1f GB" % (
                     cap["used_bytes"] / GB, self.reserve / GB, self.mem_alloc / GB))
             self.starting += 1
+            self.docker_starting_gb += docker_gb
         t0 = now()
         cpus = None
         gpus = []
@@ -2332,14 +2478,17 @@ class Server:
             # sandboxes: a stop during systrap's ptrace attach to a new stub panics the sentry ("Unknown syscall 56
             # error: unable to attach"); runsc's own CPU limits need a cgroup it creates (docs/design.md, "CPU").
             cpus = self.pick_cpus(max(cpu, self.a.min_cores))
+            root = self.images.rootfs(key)
             meta = {"id": sid, "image_key": key, "image": body.get("image"), "env": env,
-                    "workdir": body.get("workdir") or start_dir(img, body.get("dockerfile"), self.images.rootfs(key)),
+                    "shell": image_shell(root, img["env"]),
+                    "workdir": body.get("workdir") or start_dir(img, body.get("dockerfile"), root),
                     "labels": body.get("labels") or {},
                     "cpu": cpu, "memory": mem, "cpus": cpus,
                     **disk_meta(img, disk, self.a.disk_reserve_mb),
                     "gpus": gpus, "gpu_type": self.gpu_type if gpus else None,
                     "shm_mb": int(body.get("shm_mb") or 0) or None,
                     "network_block_all": bool(body.get("network_block_all")), "net_mode": self.a.net_mode,
+                    "docker": docker, "docker_disk_gb": docker_gb or None,
                     "idle_ttl_sec": float(body.get("idle_ttl_sec") or self.a.idle_ttl),
                     "ttl_sec": float(body.get("ttl_sec") or 0), "created": now()}
             sb = Sandbox(d, meta)
@@ -2385,6 +2534,7 @@ class Server:
         finally:
             with self.lock:
                 self.starting -= 1
+                self.docker_starting_gb -= docker_gb
 
     def delete(self, sid, reason="api"):
         with self.lock:
@@ -2412,12 +2562,31 @@ class Server:
             raise ApiError(409, "a GPU sandbox cannot be stopped: gVisor's checkpoint does not cover nvproxy")
         with sb.lock:
             if not sb.meta.get("stopped"):
-                sb.checkpoint_stop()
-                self.unpin(sb.meta.get("cpus"))
-                sb.meta["cpus"] = []
-                sb.save()
-                self.counters["stopped"] += 1
-                LOG("stop_sandbox", id=sid)
+                reserved = 0
+                if sb.meta.get("docker"):
+                    # the checkpoint holds the sandbox's memory and what /var/lib/docker holds, written while the
+                    # filestore still exists: refused while the disk cannot hold that and 1 GiB more (accounting for
+                    # concurrent docker stops in progress)
+                    need = sb.mem_bytes + sb.docker_disk_used() + GB
+                    with self.lock:
+                        st = os.statvfs(sb.d)
+                        free = st.f_bavail * st.f_frsize - self.docker_stopping_bytes
+                        if free < need:
+                            raise ApiError(503, "no disk for the checkpoint: about %.1f GB needed, %.1f GB free" % (
+                                need / GB, max(0, free) / GB))
+                        self.docker_stopping_bytes += need
+                        reserved = need
+                try:
+                    sb.checkpoint_stop()
+                    self.unpin(sb.meta.get("cpus"))
+                    sb.meta["cpus"] = []
+                    sb.save()
+                    self.counters["stopped"] += 1
+                    LOG("stop_sandbox", id=sid)
+                finally:
+                    if reserved:
+                        with self.lock:
+                            self.docker_stopping_bytes -= reserved
         return sb.describe()
 
     def start(self, sid):
@@ -2912,6 +3081,10 @@ def main():
     ap.add_argument("--max-sandboxes", type=int, default=600)
     ap.add_argument("--max-builds", type=int, default=12)
     ap.add_argument("--min-free-gb", type=float, default=120)
+    ap.add_argument("--docker-disk-gb", type=float, default=0,
+                    help="GiB this daemon may promise to docker sandboxes' /var/lib/docker in all (the sum of their "
+                         "docker_disk_gb); 0: only the disk's free space less --min-free-gb. Set it when several "
+                         "pilots share one node's scratch, so their promises together fit the disk")
     ap.add_argument("--idle-ttl", type=float, default=900)
     ap.add_argument("--stopped-ttl", type=float, default=86400,
                     help="seconds a stopped sandbox (and its checkpoint on disk) is kept before it is deleted")

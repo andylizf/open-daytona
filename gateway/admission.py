@@ -3,9 +3,11 @@
 Why: with too many sandboxes per core, timing-sensitive tests fail and RL rewards drift away from what a hosted
 sandbox gives (measured: ~0.19 core per sandbox drifted, ~0.8 core per sandbox matched). Each running sandbox takes
 one slot whatever it requested: the measured threshold is per sandbox, and counting keeps the queue strictly FIFO
-with no head-of-line blocking by large requests. A create asking for GPUs waits in the same queue, but while no node has the
-GPUs it asks for free, the creates behind it are admitted past it. A sandbox holds its slot from admission until it is deleted or
-stopped; starting a stopped sandbox takes a slot again without waiting.
+with no head-of-line blocking by large requests. A create asking for GPUs, or for docker, waits in the same queue, but
+while no node has the GPUs it asks for free, or the /var/lib/docker room, the creates behind it are admitted past it.
+A sandbox holds its slot from admission until it is deleted or stopped; starting a stopped sandbox takes a slot again
+without waiting. A create whose types or combinations sbxd always refuses (check_create) fails with 400 at submit and
+is never queued.
 
 The running count is kept here and corrected from the nodes' health: after a probe round that began after the last
 local change, it is set to the nodes' sum of (sandboxes + starting - stopped), which also catches sandboxes the
@@ -25,6 +27,23 @@ import collections, json, threading, time, uuid
 
 QID_LABEL = "open-daytona.qid"
 RETRY_PAUSE = 2.0   # after a node refused an admitted create (503: no memory, warming), the queue head waits this long
+
+
+def check_create(spec):
+    """The 400 a create gets at once, before admission queues it: the types and combinations sbxd refuses whatever its
+    load (sbxd Server.check_create). -> the error message, or None."""
+    if "docker" in spec and not isinstance(spec["docker"], bool):
+        return "docker must be true or false"
+    for k in ("disk_gb", "docker_disk_gb"):
+        v = spec.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v <= 0):
+            return "%s must be a positive integer (GiB)" % k
+    if spec.get("docker"):
+        if spec.get("network_block_all"):
+            return "docker=true with network_block_all is not supported"
+        if spec.get("gpu"):
+            return "docker=true with gpu is not supported"
+    return None
 
 
 class Entry:
@@ -109,7 +128,14 @@ class Admission:
 
     # -- queue --------------------------------------------------------------------
     def submit(self, spec, timeout=None, park=False):
-        """Queue a create (idempotent per request_id). -> Entry. A retry of a parked entry resumes it in place."""
+        """Queue a create (idempotent per request_id). -> Entry. A retry of a parked entry resumes it in place. A create
+        check_create refuses is never queued: its entry comes back failed (400) at once."""
+        err = check_create(spec)
+        if err:
+            e = Entry(dict(spec), 0)
+            e.state, e.error, e.t_end = "failed", (400, err), time.time()
+            e.ev.set()
+            return e
         rid = spec.get("request_id")
         timeout = self.default_timeout if timeout is None else timeout
         with self.cond:
@@ -221,8 +247,8 @@ class Admission:
                 return
             cap = self.capacity()
             while self.running < cap:
-                # FIFO, except that a GPU create no node can take now is passed over (gateway.gpu_fits_now)
-                e = next((x for x in self.queue if x.state == "queued" and self.gw.gpu_fits_now(x.spec)), None)
+                # FIFO, except that a GPU or docker create no node can take now is passed over (gateway.fits_now)
+                e = next((x for x in self.queue if x.state == "queued" and self.gw.fits_now(x.spec)), None)
                 if e is None:
                     break
                 self.queue.remove(e)

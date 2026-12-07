@@ -3,6 +3,8 @@ docs/api.md). Python 3.9+. examples/rl_adapter.py wraps it for an asyncio RL har
 
     c = Client()                                  # SBX_URL and SBX_TOKEN / SBX_TOKEN_FILE
     sb = c.create(image="ubuntu:22.04", cpu=1, memory=2, disk_gb=10, labels={"run": "x"})
+    # or, for Docker-in-Docker (docs/api.md; start dockerd with a command, as `dockerd-entrypoint.sh dockerd &`):
+    #   sb = c.create(image="docker:28.3.3-dind", docker=True, docker_disk_gb=20)
     rc, out = c.exec(sb["id"], "echo hi", user="root", timeout=30)
     c.put(sb["id"], "/tmp/f", b"data"); c.get(sb["id"], "/tmp/f"); c.delete(sb["id"])
 """

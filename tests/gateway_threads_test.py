@@ -170,7 +170,7 @@ class AdmGW:
     def live(self):
         return {"ja": {"health": health("ja"), "at": time.time()}}
 
-    def gpu_fits_now(self, spec):
+    def fits_now(self, spec):
         if self.fit_fail:
             self.fit_fail -= 1
             raise RuntimeError("injected dispatch failure")

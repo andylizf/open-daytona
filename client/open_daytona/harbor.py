@@ -14,9 +14,11 @@ with DAYTONA_API_URL=http://<gateway>:8790/api and DAYTONA_API_KEY=<pool token>,
    here, sets allow_http on the SDK's store for http addresses. Against a gateway behind https it changes nothing.
 2. A docker-compose.yaml that only sizes /dev/shm and reserves NVIDIA GPUs for the one service `main` (what a GPU task
    writes for Harbor's docker environment) makes Harbor's Daytona environment run the task as docker compose inside
-   the sandbox (Docker-in-Docker), which open-daytona does not have, and refuse its GPUs. Such a task runs as a direct
-   sandbox here: the GPUs come from the task's `gpus` / `gpu_types` as with any task, and shm_size is passed to the
-   pool as the label open-daytona.shm_mb. Any other compose file is left to Harbor.
+   the sandbox (Docker-in-Docker), which refuses its GPUs (and open-daytona's docker sandboxes take none). Such a task
+   runs as a direct sandbox here: the GPUs come from the task's `gpus` / `gpu_types` as with any task, and shm_size is
+   passed to the pool as the label open-daytona.shm_mb. Any other compose file is left to Harbor, whose
+   Docker-in-Docker sandbox (Image.base of its dind_image, docker:28.3.3-dind) the pool runs in docker mode on a
+   --net-mode private node (docs/daytona-compat.md, "Docker-in-Docker").
 
 One option, `--ek gpu_types=H100,H200`: the GPU types a GPU task may get, in place of its task.toml `gpu_types`
 (Harbor itself only overrides the count, --override-gpus). The task's time limits assume the types it lists.

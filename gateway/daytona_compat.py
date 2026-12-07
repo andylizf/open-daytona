@@ -11,14 +11,21 @@ directory, exported variables, functions) is saved in the sandbox after each com
 (session_cmd), so it survives gateway and daemon restarts and stop/start.
 Python 3.9+, standard library only.
 """
-import base64, collections, email.parser, email.policy, hashlib, hmac, io, json, os, re, shlex, struct, tarfile, \
-    threading, time, urllib.parse, uuid
+import base64, collections, email.parser, email.policy, hashlib, hmac, io, json, os, re, shlex, struct, sys, \
+    tarfile, threading, time, urllib.parse, uuid
 from xml.etree import ElementTree
+
+# the Dockerfile parser the image builder uses (sbxd/dockerfile_syntax.py, a sibling directory here and in the wheel's
+# open_daytona/_server/), so a Dockerfile's base reads the same here as where it is built; appended, so no sbxd module
+# shadows one of the gateway's
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sbxd"))
+import dockerfile_syntax  # noqa: E402
 
 ENV_LABEL = "open-daytona.env"      # reserved label: JSON of the sandbox env vars given at create
 NAME_LABEL = "open-daytona.name"    # reserved label: the name given at create
 QID_LABEL = "open-daytona.qid"      # reserved label: the queue id a sandbox was created under (admission.py)
 SHM_LABEL = "open-daytona.shm_mb"   # label a client may set: /dev/shm size in MiB (Docker's --shm-size)
+DOCKER_LABEL = "open-daytona.docker"  # label a client may set: 1/true = docker mode (Docker-in-Docker), 0/false = never
 HIDDEN = (ENV_LABEL, NAME_LABEL, QID_LABEL)
 # largest build context (all its files, uncompressed) a create may carry. It travels base64-encoded in the create
 # sent to the daemon, so a create holds a few times this in memory on both sides while it is handed over.
@@ -187,6 +194,29 @@ def _dto(desc, toolbox_url, state="started"):
 
 # ---------------------------------------------------------------- main API
 
+def is_dind_image(ref):
+    """Whether an image reference names a Docker-in-Docker image: its tag is `dind` or ends in `-dind`
+    (docker:dind, docker:28.3.3-dind, Harbor's default dind_image; docker:dind-rootless is not one)."""
+    name = (ref or "").strip().split("@", 1)[0].rsplit("/", 1)[-1]
+    tag = name.split(":", 1)[1] if ":" in name else ""
+    return tag == "dind" or tag.endswith("-dind")
+
+
+def docker_wanted(labels, image=None, dockerfile=None):
+    """Docker mode for a create (sbxd docker=true): label open-daytona.docker 1/true or 0/false decides; without it, on
+    when the image, or the last FROM of the Dockerfile, is a DinD image (is_dind_image). Raises CompatError 400 on
+    another label value."""
+    v = (labels or {}).get(DOCKER_LABEL)
+    v = "" if v is None else str(v).strip().lower()
+    if v in ("1", "true"):
+        return True
+    if v in ("0", "false"):
+        return False
+    if v:
+        raise CompatError(400, "label %s must be 1, true, 0 or false" % DOCKER_LABEL)
+    return is_dind_image(image) or is_dind_image(dockerfile_syntax.final_base(dockerfile))
+
+
 def _create(gw, body, toolbox_url):
     b = json.loads(body or b"{}")
     if b.get("volumes"):
@@ -214,6 +244,11 @@ def _create(gw, body, toolbox_url):
         spec["image"] = b["snapshot"]  # a snapshot name is taken as an image reference
     else:
         return _err(400, "give an image (buildInfo) or a snapshot name usable as an image reference")
+    try:
+        if docker_wanted(b.get("labels"), spec.get("image"), spec.get("dockerfile")):
+            spec["docker"] = True
+    except CompatError as e:
+        return _err(e.status, str(e))
     labels = dict(b.get("labels") or {})
     if b.get("env"):
         labels[ENV_LABEL] = json.dumps(b["env"], sort_keys=True)
@@ -351,7 +386,9 @@ def session_cmd(command, cid, session, init_cwd=None, init_env=None):
     command then runs in the current shell, so `cd`, `export` and function definitions take effect, with its stderr
     to a file. An EXIT trap saves the state again whatever way the command ends (`exit` included), then prints a
     separator and the stderr file after stdout, so one exec returns stdout and stderr apart (/v1 merges them) and the
-    command's own exit status. Not kept: unexported variables, aliases, shell options, background jobs."""
+    command's own exit status. Not kept: unexported variables, aliases, shell options, background jobs; under a POSIX
+    sh without bash (Alpine images, where /v1 runs commands with sh), functions either: `declare -f` is bash's, so its
+    failure is ignored and the exported variables and working directory are saved all the same."""
     d = "%s/%s" % (SESSION_DIR, re.sub(r"[^A-Za-z0-9_.-]", "_", session))
     q = shlex.quote
     init = ""
@@ -363,8 +400,8 @@ def session_cmd(command, cid, session, init_cwd=None, init_env=None):
             "if [ -f \"$__od_d/env\" ]; then . \"$__od_d/env\" 2>/dev/null; cd -- \"$(cat \"$__od_d/cwd\")\" 2>/dev/null\n"
             "else\n%(init)s:\nfi\n"
             "__od_save() {\n__od_rc=$?\n"
-            "{ export -p | grep -v -E '^declare -x (PWD|OLDPWD|SHLVL|_)='; declare -f; } > \"$__od_d/env.tmp\" 2>/dev/null"
-            " && mv -f \"$__od_d/env.tmp\" \"$__od_d/env\"\npwd > \"$__od_d/cwd\"\n"
+            "{ export -p | grep -v -E '^(declare -x|export) (PWD|OLDPWD|SHLVL|_)='; declare -f 2>/dev/null || :; }"
+            " > \"$__od_d/env.tmp\" 2>/dev/null && mv -f \"$__od_d/env.tmp\" \"$__od_d/env\"\npwd > \"$__od_d/cwd\"\n"
             "exec 2>&3\nprintf %%s %(sep)s\ncat \"$__od_d/%(cid)s.err\" 2>/dev/null\nrm -f \"$__od_d/%(cid)s.err\"\n"
             "exit $__od_rc\n}\n"
             "exec 3>&2 2>\"$__od_d/%(cid)s.err\"\ntrap __od_save EXIT\n%(cmd)s\n") % {

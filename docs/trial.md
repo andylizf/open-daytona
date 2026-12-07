@@ -53,6 +53,7 @@ the trial limit of 2 per sandbox` (2.x).
 | cores per sandbox (`max_cpu`) | 2 | enough to install packages and run tests; a sandbox's `cpu` is a floor on the cores it may use, while admission counts every sandbox as 0.8 core whatever it asks |
 | memory per sandbox (`max_memory_gb`) | 4 GiB | each pilot has 64 GB; a few large sandboxes must not starve the rest. The cap is a limit, not a reservation: 35 sandboxes at 4 GiB would exceed a 32-core pilot's 64 GB, and a daemon whose measured memory use nears its allocation refuses creates, which then go to another node or wait in the admission queue. Trial sandboxes are mostly idle (tens of MB each) |
 | disk per sandbox (`max_disk_gb`) | 10 GiB | node-local scratch is shared with other users of the cluster |
+| Docker-in-Docker | off | the front sets `open-daytona.docker=0` on every create, so a DinD image runs as a plain sandbox and no sandbox gets a `/var/lib/docker` beyond `max_disk_gb`; the trial's `--net-mode egress` daemons refuse `docker: true` too |
 | lifetime (`max_ttl_min`) | 30 min | a trial sandbox is for trying the API, and the lifetime bounds what any one sandbox can do; the idle timeout is at most the lifetime |
 | sandboxes at once per user (`user_concurrent`) | 3 | lets a user try parallel sandboxes without taking the pool |
 | sandboxes per user per day (`user_per_day`) | 30 | bounds image builds and churn from one account |

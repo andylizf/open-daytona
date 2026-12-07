@@ -65,6 +65,17 @@ found by its labels after a client-side create timeout, as Harbor's cleanup does
 | `fs.write_bytes`, `read_bytes`, `stat`, `list`, `mkdir`, `remove` | a missing file raises `NotFoundError` | yes |
 | `fs.upload_file`, `download_file`, `session.start`, `d.v2.list`, `argv=` commands, other builders without local files; `create(..., lifecycle_policy=...)`, whose idle expiry and timeout map to the pool's TTLs | served by the same handlers | no |
 
+### Docker-in-Docker
+
+Both layers create a docker sandbox (`docker: true` in `/v1`, [api.md](api.md)) when the create carries the label
+`open-daytona.docker` set to `1` or `true`, or, without that label, when its image is a Docker-in-Docker image: a tag
+of `dind` or ending in `-dind` (`docker:dind`, `docker:28.3.3-dind`; `docker:dind-rootless` is not one), given as the
+image reference, the snapshot name, or the last `FROM` of the Dockerfile the SDK sends (`Image.base(ref)` sends
+`FROM <ref>`). The label set to `0` or `false` turns it off for a DinD image; another value is refused with 400.
+`tests/docker_mode_test.py` checks each trigger over HTTP, without the SDK. The Dockerfile is read with the image
+builder's own parser (`sbxd/dockerfile_syntax.py`), so continuation lines and heredocs count as they do in a build. The
+public trial's front sets the label to `0` on every create ([trial.md](trial.md)).
+
 The v2 SDK also asks for an events-hub ticket and a sandbox access token. Both answer 501 here; the SDK then polls and
 uses the API key, and the tests pass that way.
 
@@ -97,7 +108,17 @@ It is Harbor's own Daytona environment with two changes: it imports `open_dayton
 (`[verifier] environment_mode = "separate"`, built from `tests/Dockerfile` with COPY sources) and any
 `environment/Dockerfile` with local files build over plain http; and a task whose `docker-compose.yaml` only sizes
 `/dev/shm` and reserves NVIDIA GPUs for its one service `main` runs as a direct sandbox, with that shm size, instead
-of Harbor's Docker-in-Docker compose mode, which refuses GPUs. `--ek gpu_types=H100,H200` replaces a task's
+of Harbor's Docker-in-Docker compose mode, which refuses GPUs. Any other compose task runs in Harbor's own
+Docker-in-Docker mode, unchanged: Harbor creates its sandbox from `Image.base("docker:28.3.3-dind")` (its `dind_image`),
+which the 0.x layer turns into a docker sandbox, then runs `dockerd-entrypoint.sh dockerd` and polls `docker info` for
+up to `dockerd_wait_sec` (60 s); dockerd answers in about 2 s. With `--ek dind_snapshot=<name>`, add
+`--ek labels='{"open-daytona.docker": "1"}'` unless the name itself is a DinD image. Such a task needs a pool on
+`--net-mode private` whose nodes reach the registries its compose file pulls from
+([known-gaps.md](known-gaps.md#docker-in-docker-online-images-private-network-only)). Measured in December 2026 with
+Harbor 0.25.0, `daytona` 0.234.0 and this environment on one x86_64 node (`--net-mode private`): a task whose compose
+file adds a `redis` service beside `main` (built from a Dockerfile `FROM redis:7-alpine`) ran with Harbor's oracle
+agent, which writes a key to `redis` by service name, and its verifier read it back: reward 1.0, no exception, 44 s
+in all, of which 16 s set up the environment (sandbox, dockerd, compose build and up). `--ek gpu_types=H100,H200` replaces a task's
 `gpu_types`. Harbor 0.25.0's `daytona` extra resolves to `daytona` 2.x, whose package root no longer exports what
 Harbor's Daytona environment imports, so that environment reports the extra as missing; the `harbor` extra of `open-daytona` pins `daytona<1`
 (tested: 0.234.0 and 0.234.1).

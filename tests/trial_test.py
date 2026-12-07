@@ -241,6 +241,10 @@ try:
     check("v0_ttl_forced_30min", spec.get("ttl_sec") == 1800 and spec.get("idle_ttl_sec") <= 1800, spec)
     check("v0_owner_labels_set_and_hidden", spec["labels"].get("open-daytona.trial-owner") == "1001" and
           spec["labels"].get("open-daytona.trial") == "1" and "open-daytona.trial-owner" not in sb["labels"],
+          spec["labels"])
+    # no Docker-in-Docker on the trial: the front sets the inner layers' docker label off on every create, and hides it
+    check("v0_no_docker_label_set_and_hidden", spec["labels"].get("open-daytona.docker") == "0" and
+          not spec.get("docker") and "open-daytona.docker" not in sb["labels"],
           (spec["labels"], sb["labels"]))
     check("v0_toolbox_url_is_front", sb["toolboxProxyUrl"] == "http://127.0.0.1:%d/api/toolbox" % f_port,
           sb["toolboxProxyUrl"])

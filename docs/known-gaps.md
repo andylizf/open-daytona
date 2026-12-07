@@ -4,9 +4,23 @@
 
 No inbound ports: nothing outside a sandbox can connect to a service inside it, so there are no preview links.
 
-## No Docker-in-Docker
+## Docker-in-Docker: online images, private network only
 
-No Docker-in-Docker, so no docker compose tasks.
+Docker-in-Docker (`docker: true`, [design](design.md#docker-in-docker)) runs only on daemons with `--net-mode private`,
+and not with `gpu` or `network_block_all` (400). `--net-mode egress`, the public trial's mode, refuses it: inner
+containers there would have no DNS and no proxy. The inner dockerd pulls its images from their registries at run time,
+so a node without internet access cannot run a docker compose task; there is no pool-side registry mirror yet.
+
+- Disk: each docker sandbox is promised `docker_disk_gb` of the node's disk on top of `disk_gb`. A daemon only knows
+  its own promises, so pilots that share one node's scratch filesystem can together promise more than it holds unless
+  each runs with `--docker-disk-gb` set to its share ([slurm.md](slurm.md)).
+- Stop: the checkpoint holds the sandbox's memory and what `/var/lib/docker` holds, so a stop needs that much free disk
+  (503 otherwise). dockerd and the containers it ran do not survive a stop and start, as with every process a command
+  started; `/var/lib/docker` does.
+- Inside a docker sandbox `/sys/fs/cgroup` is gVisor's own cgroup v1 tree, so the `cpu.max` file other sandboxes show is
+  absent.
+- Images without bash (Alpine, the `docker:*-dind` images) run commands under sh, where a Daytona session keeps its
+  working directory and exported variables between commands but not its shell functions.
 
 ## GPU sandboxes: NVIDIA, one node, no stop
 

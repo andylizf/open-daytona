@@ -182,7 +182,7 @@ and its CPU is a set of pinned cores; creates beyond the pool's CPU capacity wai
 ## Known gaps
 
 - [No inbound ports](docs/known-gaps.md#no-inbound-ports), so no preview links.
-- [No Docker-in-Docker](docs/known-gaps.md#no-docker-in-docker), so no docker compose tasks.
+- [Docker-in-Docker](docs/known-gaps.md#docker-in-docker-online-images-private-network-only) needs `--net-mode private` and pulls inner images from their registries at run time.
 - [GPU sandboxes](docs/known-gaps.md#gpu-sandboxes-nvidia-one-node-no-stop): NVIDIA only, through gVisor's nvproxy; all of a sandbox's GPUs on one node; no stop and start.
 - [CPU is limited by core pinning](docs/known-gaps.md#cpu-is-limited-by-core-pinning), with no quota: a sandbox can use idle neighbors' cores.
 - [The memory limit is polled](docs/known-gaps.md#memory-limit-is-polled) and can overshoot.

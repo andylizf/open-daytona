@@ -8,6 +8,7 @@ The middle column describes a typical cgroup-based hosted sandbox service.
 | CPU | `nproc` shows the host's CPUs; a `cpu.max` quota holds the sandbox to `cpu` cores | `nproc` shows 48 CPUs by default; `/sys/fs/cgroup/cpu.max` shows the `cpu` quota (read-only, so thread pools such as joblib's size from it); the sandbox runs on `max(cpu, 4)` pinned cores shared with other sandboxes, with no quota within them |
 | Working directory | the image's WORKDIR, else the user's home | the same |
 | Network | own network namespace; inbound access through preview URLs or published ports | own gVisor network stack; outbound TCP and UDP through the node; no inbound connections; `network_block_all` for none |
+| Docker | Docker-in-Docker sandboxes run their own dockerd (privileged in the VM); `docker run`, `build` and `compose` work | the same with `docker: true` (or a `docker:*-dind` image through the Daytona layers), on daemons with `--net-mode private`; dockerd starts in about 2 s; inner images are pulled from their registries at run time; `/var/lib/docker` takes `docker_disk_gb` of node disk and none of the memory limit |
 | Disk | per-sandbox quota on what the sandbox writes; the write that would cross it fails, often leaving some of it free | `disk_gb` free at start, the image's files not counted; past it, ENOSPC inside that sandbox only; a file write through the API still has 16 MiB after the sandbox filled its disk |
 
 Commands return stdout and stderr merged, with output over 8 MiB cut to its head and tail, and exit code 124 on

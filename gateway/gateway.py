@@ -15,7 +15,12 @@ new creates. Every 3 s the gateway reads /v1/health on each address; a node is l
                               its load is under 0.8; a node's 503 (no capacity) moves the create to the next node;
                               all full -> 503. A create with gpu=N goes only to a node with N free GPUs of a type in
                               its gpu_type (none now -> 503, so admission keeps it queued; none in the pool that ever
-                              could -> 422); a create without GPUs prefers nodes that have none.
+                              could -> 422); a create without GPUs prefers nodes that have none. A create with
+                              docker=true goes only to a node whose health reports docker (sbxd --net-mode private)
+                              with docker_disk_max_gb >= its docker_disk_gb (none live -> 422), and of those to one
+                              with that much docker_disk_avail_gb now (none -> 503, so admission keeps it queued).
+                              Types and combinations sbxd always refuses (admission.check_create) get 400 before any
+                              queue.
                               A `request_id` is sticky to the node it was first sent to, so a retried create returns
                               the same sandbox.
   /v1/sandboxes/<id>/...      forwarded to the node named by the id's prefix (j<job>); unknown node -> 410.
@@ -76,6 +81,11 @@ def image_key(spec, arch="amd64", env_outside=False, extra=None):
     if spec.get("build_context"):
         key.update((extra or {}).get("with_context") or {})
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def docker_gb(spec):
+    """The /var/lib/docker cap a docker create asks for: docker_disk_gb, else disk_gb, else sbxd's default of 10."""
+    return int(spec.get("docker_disk_gb") or spec.get("disk_gb") or 10)
 
 
 def gpu_types(types):
@@ -478,7 +488,8 @@ class Gateway:
 
     def create(self, body_bytes):
         t_in = time.time()
-        out = self._create(body_bytes)
+        err = admission.check_create(json.loads(body_bytes or b"{}"))
+        out = (400, "application/json", json.dumps({"error": err}).encode()) if err else self._create(body_bytes)
         LOG("create", t_in=round(t_in, 3), secs=round(time.time() - t_in, 3), status=out[0], bytes=len(body_bytes or b""))
         return out
 
@@ -489,37 +500,70 @@ class Gateway:
             return 0
         return 2 if int(h.get("gpus_free") or 0) >= n else 1
 
-    def gpu_fits_now(self, spec):
-        """Whether a create of this spec can be sent to the nodes now: always without GPUs; with GPUs, when some live
-        node has them free, or when no live node ever could (the create then gets its 422 at once). Admission passes
-        over a GPU create that has to wait, so it does not hold up the creates queued behind it."""
+    @staticmethod
+    def _node_full(h):
+        return (h.get("n_sandboxes", 0) + h.get("starting", 0) >= h.get("max_sandboxes", 10 ** 9)
+                or h.get("free_bytes", 0) < 0 or bool(h.get("warming")) or bool(h.get("draining")))
+
+    @staticmethod
+    def docker_fit(h, gb):
+        """For a node's health h and a docker create of gb GiB of /var/lib/docker: 2 = it has the room now, 1 = it
+        could later, 0 = never (not a docker node, or its disk too small)."""
+        if not h.get("docker") or float(h.get("docker_disk_max_gb") or 0) < gb:
+            return 0
+        return 2 if float(h.get("docker_disk_avail_gb") or 0) >= gb and not Gateway._node_full(h) else 1
+
+    def fits_now(self, spec):
+        """Whether a create of this spec can be sent to the nodes now: a create without GPUs or docker always; with
+        them, when some live node has the GPUs free / the /var/lib/docker room now, or when no live node ever could (the
+        create then gets its 422 at once). Admission passes over a create that has to wait, so it does not hold up the
+        creates queued behind it."""
+        nodes = [v["health"] for v in self.live().values() if not v.get("drain")]
         n = int(spec.get("gpu") or 0)
-        if n <= 0:
-            return True
-        want = gpu_types(spec.get("gpu_type"))
-        fit = [self.gpu_fit(v["health"], n, want) for v in self.live().values() if not v.get("drain")]
-        return 2 in fit or 1 not in fit
+        if n > 0:
+            want = gpu_types(spec.get("gpu_type"))
+            fit = [self.gpu_fit(h, n, want) for h in nodes]
+            if 1 in fit and 2 not in fit:
+                return False
+        if spec.get("docker"):
+            fit = [self.docker_fit(h, docker_gb(spec)) for h in nodes]
+            if 1 in fit and 2 not in fit:
+                return False
+        return True
 
     def _create(self, body_bytes):
         body = json.loads(body_bytes or b"{}")
         rid = body.get("request_id")
         live = self.live()
         ngpu = int(body.get("gpu") or 0)
-        if ngpu > 0:
-            want = gpu_types(body.get("gpu_type"))
-            fit = {k: self.gpu_fit(v["health"], ngpu, want) for k, v in live.items()}
-            if not any(fit.values()):
-                have = sorted({"%sx%s" % (v["health"].get("gpus") or 0, v["health"].get("gpu_type") or "-")
-                               for v in live.values()})
-                return 422, "application/json", json.dumps({"error": "no node in the pool has %d %s GPUs (nodes: %s)" % (
-                    ngpu, "/".join(want) or "", ", ".join(have) or "none")}).encode()
-            live = {k: v for k, v in live.items() if fit[k] == 2}
-            if not live:
-                return 503, "application/json", json.dumps({"error": "no node has %d free GPUs of a type asked now" % ngpu,
-                                                             "retryable": True}).encode()
+        dgb = docker_gb(body) if body.get("docker") else 0
         if rid and rid in self.sticky and self.sticky[rid] in live:
             order = [self.sticky[rid]]
         else:
+            if body.get("docker"):
+                # only daemons that report docker mode (an older daemon would ignore the field and start a plain sandbox)
+                # and whose disk could hold the /var/lib/docker asked for; of those, the ones with that room now
+                fit = {k: self.docker_fit(v["health"], dgb) for k, v in live.items()}
+                if not any(fit.values()):
+                    return 422, "application/json", json.dumps({"error": "docker=true, docker_disk_gb %d: no live node runs "
+                                                                         "docker mode (sbxd --net-mode private) with that "
+                                                                         "much disk" % dgb}).encode()
+                live = {k: v for k, v in live.items() if fit[k] == 2}
+                if not live:
+                    return 503, "application/json", json.dumps({"error": "docker=true: no node has %d GB for /var/lib/docker "
+                                                                         "now" % dgb, "retryable": True}).encode()
+            if ngpu > 0:
+                want = gpu_types(body.get("gpu_type"))
+                fit = {k: self.gpu_fit(v["health"], ngpu, want) for k, v in live.items()}
+                if not any(fit.values()):
+                    have = sorted({"%sx%s" % (v["health"].get("gpus") or 0, v["health"].get("gpu_type") or "-")
+                                   for v in live.values()})
+                    return 422, "application/json", json.dumps({"error": "no node in the pool has %d %s GPUs (nodes: %s)" % (
+                        ngpu, "/".join(want) or "", ", ".join(have) or "none")}).encode()
+                live = {k: v for k, v in live.items() if fit[k] == 2}
+                if not live:
+                    return 503, "application/json", json.dumps({"error": "no node has %d free GPUs of a type asked now" % ngpu,
+                                                                 "retryable": True}).encode()
             keys = {}
 
             def score(item):
@@ -535,8 +579,7 @@ class Gateway:
                 mem_load = 1.0 - h["free_bytes"] / max(1, h["mem_alloc_bytes"])
                 cpu_load = h.get("cpu_requested", 0) / max(1.0, h["n_cpus"] * CPU_OVERSUB)
                 load = max(mem_load, cpu_load)
-                full = h["n_sandboxes"] + h.get("starting", 0) >= h.get("max_sandboxes", 10 ** 9) \
-                    or h["free_bytes"] < 0 or bool(h.get("warming")) or bool(h.get("draining"))
+                full = self._node_full(h)
                 # a create without GPUs leaves the GPU nodes' cores to the GPU sandboxes when it can
                 spare = ngpu > 0 or not int(h.get("gpus") or 0)
                 return (not full, spare, cached and load < 0.8, -load)
@@ -563,6 +606,8 @@ class Gateway:
                         h["n_sandboxes"] += sign
                         h["cpu_requested"] = h.get("cpu_requested", 0) + sign * cpu
                         h["gpus_free"] = int(h.get("gpus_free") or 0) - sign * ngpu
+                        if dgb:
+                            h["docker_disk_avail_gb"] = max(0.0, float(h.get("docker_disk_avail_gb") or 0) - sign * dgb)
             charge(1)
             st, ct, data = self.forward(k, "POST", "/v1/sandboxes", body_bytes, 3600, "application/json")
             if st == 200:

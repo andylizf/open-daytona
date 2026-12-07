@@ -40,6 +40,13 @@ images from the shared cache: build or pull them once where there is internet (`
 with the same `--shared-cache`), and a Dockerfile built on a node (a Harbor separate verifier) starts from its cached
 FROM image.
 
+Docker-in-Docker (`docker: true`, [design.md](design.md#docker-in-docker)) needs the daemons' default `--net-mode
+private`, and each docker sandbox is promised up to `docker_disk_gb` of the pilot's scratch for `/var/lib/docker` beyond
+`--min-free-gb`. A daemon counts only its own promises: when several pilots can land on one node and share its scratch
+filesystem, give each a budget that together fits, with `SBX_DAEMON_ARGS="--docker-disk-gb <GiB>"` (for example the
+scratch size less `--min-free-gb`, divided by the most pilots one node can hold). `/v1/health` reports each daemon's
+`docker_disk_max_gb` and `docker_disk_avail_gb`, and the gateway sends a docker create only to a node with the room.
+
 Operations: `slurm/reload_daemon.sh <job>` loads new daemon code into a running pilot without losing its sandboxes;
 `slurm/stop_pilots.sh <job>...` packs each pilot's node-local logs and records and cancels it; `slurm/set_mem_limit.sh` changes the memory
 limit on running pilots; `POST /v1/prebuild` builds a task list's images on every node ahead of time.

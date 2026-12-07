@@ -78,6 +78,11 @@ def _create(gw, body, headers, toolbox_url):
         return _err(404, "NOT_FOUND", "image %s not found" % image)
     else:
         spec["dockerfile"] = "FROM %s\n" % image
+    try:
+        if dc.docker_wanted(b.get("labels"), image, spec["dockerfile"]):
+            spec["docker"] = True
+    except dc.CompatError as e:
+        return _err(e.status, "BAD_REQUEST", str(e))
     labels = dict(b.get("labels") or {})
     if b.get("env"):
         labels[dc.ENV_LABEL] = json.dumps(b["env"], sort_keys=True)

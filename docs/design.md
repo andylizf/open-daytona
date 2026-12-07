@@ -31,7 +31,7 @@ Each sandbox is a `runsc run --detach` of an OCI bundle:
   leaves nothing free; a hosted sandbox's XFS project quota refuses the write that would cross the quota and often
   keeps the rest of it free, and a grader can still upload its tests there. So a file API write that meets a full
   disk deletes the reserve once and writes again; a sandbox that deletes the reserve itself has that much more disk.
-- Docker's default capability set, a keep-alive `sh` as PID 1, a 64 MiB `/dev/shm`, the host's `resolv.conf` (or
+- Docker's default capability set (a docker sandbox gets more: [Docker-in-Docker](#docker-in-docker)), a keep-alive `sh` as PID 1, a 64 MiB `/dev/shm`, the host's `resolv.conf` (or
   systemd-resolved's upstream list when the host points at a loopback stub, which a sandbox cannot reach; under
   `--net-mode egress`, one naming no host nameserver or search domain), and a per-sandbox `/etc/hosts` whose
   hostname is a UUID.
@@ -80,6 +80,67 @@ in different sandboxes never collide.
   `network_block_all` too.
 - TCP is processed in the sandbox's netstack on its own cores: one download stream measured 73 MB/s on 1 core and
   150–200 MB/s on 4, against 400 MB/s from the node itself.
+
+## Docker-in-Docker
+
+A create with `docker: true` gives a sandbox in which the image's own dockerd runs, so `docker run`, `docker build`
+and `docker compose` work inside it as in a hosted Docker-in-Docker sandbox. Everything the inner dockerd needs is
+granted inside the gVisor sentry, which is the sandbox's kernel; no host process gains a privilege. The daemon
+changes four things for such a sandbox (`Sandbox.docker_spec`, `Sandbox.R`), and only under `--net-mode private`:
+
+- Every capability, no masked or read-only `/proc` paths and no seccomp filter, as `docker run --privileged` gives.
+- `/sys/fs/cgroup` is gVisor's own cgroupfs (v1: cpu, cpuacct, cpuset, devices, job, memory, pids) instead of the
+  read-only `cpu.max` files other sandboxes see, so the inner runc can create cgroups and limit them:
+  `docker run --memory 64m` shows `memory.limit_in_bytes` 67108864 inside the container. The sentry enforces them.
+- `/var/lib/docker` is a tmpfs inside the sentry whose pages live in a file on the node's disk,
+  `<sandbox>/varlib/.gvisor.filestore.<cid>`, through gVisor's pod mount hints
+  (`dev.gvisor.spec.mount.dockerlib.{source,type=tmpfs,share=container,options=rw,size=<docker_disk_gb>m}`). The inner
+  overlay2 driver needs a tmpfs under it (gVisor's overlay accepts only tmpfs or 9p as an upper layer; a sandbox's
+  root is itself an overlay), and a tmpfs in sentry memory would charge every image layer to the sandbox's memory
+  limit. The size cap has to be in the hint's options: a hinted mount is mounted with those and never with the spec
+  mount's, which left `df` showing 8.0E. `docker_disk_gb` defaults to `disk_gb` and is separate from it. The file is
+  sparse, so the daemon counts what it has promised: `docker_disk_avail_gb` is the disk's free space less
+  `--min-free-gb` (room for logs, records and checkpoints) and less what each docker sandbox, running or starting, may
+  still grow by; with `--docker-disk-gb` it is also within that budget less the caps already given, which is how pilots
+  sharing one node's scratch split it. A create gets 503 above `docker_disk_avail_gb` and 400 above
+  `docker_disk_max_gb` (the disk less `--min-free-gb`, within the budget); the gateway reads both from `/v1/health` and
+  sends a docker create only to a node that could hold it, so a small-disk node never fails a create a larger one
+  takes.
+- `runsc --net-raw --allow-packet-socket-write`. Docker 28's bridge driver announces each new veth with gratuitous
+  ARP and unsolicited neighbor advertisements over packet sockets, and fails with `failed to advertise addresses:
+  operation not supported` without them. What those sockets write reaches only the sandbox's own netstack: the
+  netgofer's stack registers TCP and UDP alone and makes each flow again from an ordinary host socket, so a forged
+  frame or source address never leaves the sentry. Under `--net-mode host` the sandbox would share the node's
+  network, and under `--net-mode egress` inner containers would get no DNS and no proxy, so a daemon in either mode
+  refuses `docker: true` (400). The public trial sets the docker label off on every create as well.
+
+Nothing is changed inside the image. `dockerd-entrypoint.sh dockerd`, the command Harbor runs, switches to legacy
+iptables, the one gVisor implements (it has no nftables), and dockerd then sets up its own NAT (`MASQUERADE` for
+each bridge), its filter chains and `ip_forward`, all in the sentry's netstack. Measured on a 256-core x86_64 node
+(Rocky-based, `--net-mode private`, systrap, the default runsc) with `docker:28.3.3-dind`, fresh `/var/lib/docker`
+and images pulled from Docker Hub at run time (`tests/docker_mode_test.py`):
+
+| step | time |
+|---|---|
+| create (image cached) | 0.8 s |
+| dockerd ready (`docker info` answers), unmodified entrypoint | 1.7-1.9 s |
+| `docker run --rm alpine:3.20` with its pull, outbound HTTPS from the container | 1.5-2.4 s |
+| `docker build`: `FROM alpine:3.20`, `RUN apk add curl`, `COPY`, then run | 2.7-2.8 s |
+| `docker compose up -d`: two services on a custom bridge, with pulls | 3.0-3.8 s |
+| stop (checkpoint) / start (restore) | 0.1-0.2 s / 0.3-0.4 s |
+
+In the compose project the client service resolved `redis` to `172.18.0.2` through Docker's embedded DNS, got
+`+PONG` from it over TCP, and reached `https://pypi.org`. With dockerd, containerd and the two services running and
+127 MB in `/var/lib/docker`, the sentry's memory file held 103 MB, which is what the memory limit counts; the
+filestore's pages are file pages on disk and count toward none of the daemon's memory figures.
+
+Stop and start work as for any sandbox. runsc deletes the filestore when the sandbox is checkpointed and the
+checkpoint carries what `/var/lib/docker` held (69 MB of `pages.img` with a pulled `redis:7-alpine`); restore writes
+it back into a new filestore. Both exist while the checkpoint is written, so a stop is refused (503) while the disk
+cannot hold the sandbox's sampled memory, what `/var/lib/docker` holds and 1 GiB more. dockerd does not survive the restore, as no process a command started does; started
+again, it finds its images and networks and runs containers with network as before. Inner images come from their
+registries over the sandbox's network; there is no pool-side mirror for nodes without internet access
+([known-gaps.md](known-gaps.md#docker-in-docker-online-images-private-network-only)).
 
 ## Image builder
 

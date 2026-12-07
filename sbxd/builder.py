@@ -4,8 +4,11 @@ digest from a mirror first: see pull_uris), and the Dockerfile helpers (parse_do
 staging, inroot path resolution inside a rootfs). Image ENV is kept in Apptainer's env-file layout under
 /.singularity.d/env, or beside the rootfs with ENV_OUTSIDE (env_dir). Python 3.9+, standard library only.
 """
-import base64, errno, glob, hashlib, http.client, json, os, platform, re, shlex, shutil, signal, subprocess, tarfile, \
-    time, urllib.request, urllib.error
+import base64, errno, glob, hashlib, http.client, json, os, platform, re, shlex, shutil, signal, subprocess, sys, \
+    tarfile, time, urllib.request, urllib.error
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dockerfile_syntax import parse_dockerfile  # noqa: E402,F401  (builder.parse_dockerfile, as sbxd.py calls it)
 
 TAIL = 4000
 # the image platform pulled from a multi-arch index: the host's own (SBX_IMAGE_ARCH overrides)
@@ -42,34 +45,6 @@ def run(cmd, timeout=600, input=None, env=None, outfile=None):
         with open(outfile, "ab") as f:
             f.write(out or b"")
     return {"rc": rc, "timeout": to, "secs": round(time.time() - t0, 2), "out": tail(out)}
-
-
-def parse_dockerfile(text):
-    """-> list of (INSTR, rest). Joins continuations (dropping comment lines inside them, as Docker does), keeps
-    heredoc bodies (RUN <<EOF ... EOF)."""
-    lines, out, i = text.split("\n"), [], 0
-    while i < len(lines):
-        line = lines[i]
-        i += 1
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        while line.rstrip().endswith("\\") and i < len(lines):
-            nxt = lines[i]
-            i += 1
-            if nxt.lstrip().startswith("#"):
-                continue
-            line = line.rstrip()[:-1] + nxt  # Docker drops the backslash-newline pair
-        m = re.search(r"<<-?\s*['\"]?(\w+)['\"]?", line)
-        if m and line.split(None, 1)[0].upper() in ("RUN", "COPY"):
-            term, body = m.group(1), []
-            while i < len(lines) and lines[i].strip() != term:
-                body.append(lines[i])
-                i += 1
-            i += 1
-            line = line + "\n" + "\n".join(body) + "\n" + term
-        instr, _, rest = line.strip().partition(" ")
-        out.append((instr.upper(), rest.strip()))
-    return out
 
 
 def to_docker_uri(ref):
