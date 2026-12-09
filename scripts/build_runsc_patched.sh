@@ -1,7 +1,7 @@
 #!/bin/bash
-# Build the runsc that sbxd/install_runsc.sh installs by default: gVisor at release-20261123.0-62 (a commit on its `go`
+# Build the runsc that sbxd/install_runsc.sh installs by default: gVisor at release-20261123.0-134 (a commit on its `go`
 # branch, a plain Go module with generated files checked in, built with `go build`, no Bazel; the first one whose
-# nvproxy supports NVIDIA driver 615.71.10, google/gvisor#17018, so GPU sandboxes run on such nodes) plus six patches:
+# nvproxy supports NVIDIA driver 620.70.10, google/gvisor#17979, so GPU sandboxes run on such nodes) plus six patches:
 # patches/devpts-isig-pending-line.patch, the fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062;
 # patches/cow-break-page-granular.patch, which copies only the written pages on a copy-on-write break, as Linux does
 # (upstream copies the 2 MiB around them, so forked workers hold far more memory than under Linux);
@@ -33,17 +33,17 @@ set -euo pipefail
 arch=${1:-amd64}
 case "$arch" in amd64) upstream_arch=x86_64 ;; *) echo "only amd64 is supported (see the header)" >&2; exit 2 ;; esac
 root=$(cd "$(dirname "$0")/.." && pwd)
-commit=2b28ba4fface1d0ee0136c84da507d93c91e41e1   # go branch: "Merge release-20261123.0-62-gd6f0d4762 (automated)"
+commit=b8e4d17f2136ca8aa03b9d60edd670ca0dd70942   # go branch: "Merge release-20261123.0-134-gfa2056c7b (automated)"
 release=20261123.0                                  # the upstream release whose C sidecars ship alongside
 # Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
 # gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
-label=release-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit1
+label=release-20261123.0-134-devpts-isig1-cow1-recyc2-mapr1-segv1-admit2
 patches="devpts-isig-pending-line.patch:d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
 cow-break-page-granular.patch:a66bb575a5fe1f43ca80c673b6b796091a6fc4a8a5d5447a35dd7f4818a98933
 recycle-small-waste.patch:149b164a98f9352ea65f74f80a17c8f91adf3fcddf4a22cb6e11da230f743d6c
 read-through-host-mapping.patch:6d6a962688b6130b305ae89963f9a83047315f552cb4f229ae67291194ccf83e
 segv-maperr-unmapped.patch:63da74ab7e0d9413134a1bc86cc0c66ff5fd26de0dbe112494b9537dfbe104f4
-memory-admission.patch:9de3a64bb1c7f68d2628ceece9bb59b326215cb08ad8e6fead98f28412a85734"   # segv: carried until gvisor/gvisor#17866 merges
+memory-admission.patch:787165657307cd678311dd0c04c5f7367c0373799510d5ad7ca3967d41a2b712"   # segv: carried until gvisor/gvisor#17866 merges
 work=$root/tmp/runsc-build
 src=$work/gvisor
 stage=$work/stage-$arch

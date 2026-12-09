@@ -87,7 +87,7 @@ C-c behind an unread terminal line: upstream gVisor raises no SIGINT for C-c onc
 unread on a tty (keys sent to a tmux pane while a command runs). The fix is proposed as
 [gvisor/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062). Until gVisor merges it, `install_runsc.sh`
 installs a runsc built with it on x86_64
-([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1-segv1-admit1); rebuild with
+([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-134-devpts-isig1-cow1-recyc2-mapr1-segv1-admit2); rebuild with
 `scripts/build_runsc_patched.sh`). With `--upstream`, and always on aarch64, the gap remains; from an exec,
 `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground process group works around it.
 

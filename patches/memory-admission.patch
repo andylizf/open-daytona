@@ -1586,7 +1586,7 @@ index 3ab55b7..67eee59 100644
  		// Get the thread id for the mmap name.
  		t := TaskFromContext(ctx)
 diff --git a/pkg/sentry/kernel/kernel.go b/pkg/sentry/kernel/kernel.go
-index eeb4b87..09a06f4 100644
+index c1a8a92..9220f88 100644
 --- a/pkg/sentry/kernel/kernel.go
 +++ b/pkg/sentry/kernel/kernel.go
 @@ -172,7 +172,8 @@ type Kernel struct {
@@ -1599,7 +1599,7 @@ index eeb4b87..09a06f4 100644
  
  	// See InitKernelArgs for the meaning of these fields.
  	featureSet           cpuid.FeatureSet
-@@ -2320,6 +2321,10 @@ func (k *Kernel) SetSaveError(err error) {
+@@ -2324,6 +2325,10 @@ func (k *Kernel) SetSaveError(err error) {
  // LoadFrom.
  func (k *Kernel) SetMemoryFile(mf *pgalloc.MemoryFile) {
  	k.mf = mf
@@ -1611,10 +1611,10 @@ index eeb4b87..09a06f4 100644
  
  // MemoryFile returns the MemoryFile that provides application memory.
 diff --git a/pkg/sentry/kernel/kernel_state_autogen.go b/pkg/sentry/kernel/kernel_state_autogen.go
-index 992fb9b..1e1625f 100644
+index 2c348aa..2f0e38b 100644
 --- a/pkg/sentry/kernel/kernel_state_autogen.go
 +++ b/pkg/sentry/kernel/kernel_state_autogen.go
-@@ -2638,6 +2638,34 @@ func (f *frozenStop) afterLoad(context.Context) {}
+@@ -2641,6 +2641,34 @@ func (f *frozenStop) afterLoad(context.Context) {}
  func (f *frozenStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
  }
  
@@ -1649,7 +1649,7 @@ index 992fb9b..1e1625f 100644
  func (r *runInterrupt) StateTypeName() string {
  	return "pkg/sentry/kernel.runInterrupt"
  }
-@@ -3422,6 +3450,7 @@ func init() {
+@@ -3425,6 +3453,7 @@ func init() {
  	state.RegisterNoHooks((*runApp)(nil))
  	state.RegisterNoHooks((*groupStop)(nil))
  	state.RegisterNoHooks((*frozenStop)(nil))
@@ -3094,7 +3094,7 @@ index e47f0a6..18c9040 100644
  	// Don't hold t.mu while calling t.image.release(), that may
  	// attempt to acquire TaskImage.MemoryManager.mappingMu, a lock order
 diff --git a/pkg/sentry/kernel/task_exit.go b/pkg/sentry/kernel/task_exit.go
-index 1ae593e..818a025 100644
+index 3dcb2af..68950c3 100644
 --- a/pkg/sentry/kernel/task_exit.go
 +++ b/pkg/sentry/kernel/task_exit.go
 @@ -329,12 +329,14 @@ func (*runExitMain) execute(t *Task) taskRunState {
@@ -6004,7 +6004,7 @@ index 0000000..b82d4c7
 +	}
 +}
 diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
-index a2300c0..5531a4b 100644
+index 36f40b5..86ad7bb 100644
 --- a/pkg/sentry/pgalloc/pgalloc.go
 +++ b/pkg/sentry/pgalloc/pgalloc.go
 @@ -157,8 +157,9 @@ type MemoryFile struct {
@@ -6029,7 +6029,7 @@ index a2300c0..5531a4b 100644
  	// DelayedEviction controls the extent to which the MemoryFile may delay
  	// eviction of evictable allocations.
  	DelayedEviction DelayedEvictionType
-@@ -508,6 +512,9 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
+@@ -513,6 +517,9 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
  	if !opts.DisableIMAWorkAround {
  		hostmm.IMAWorkAroundForMemFile(file.Fd())
  	}
@@ -6039,7 +6039,7 @@ index a2300c0..5531a4b 100644
  	return f, nil
  }
  
-@@ -534,7 +541,7 @@ func (f *MemoryFile) Destroy() {
+@@ -539,7 +546,7 @@ func (f *MemoryFile) Destroy() {
  	f.mu.Lock()
  	defer f.mu.Unlock()
  	f.destroyed = true
@@ -6048,7 +6048,7 @@ index a2300c0..5531a4b 100644
  }
  
  // Preconditions: f.mu must be locked.
-@@ -564,10 +571,14 @@ func (f *MemoryFile) releaserDestroyLocked() {
+@@ -569,10 +576,14 @@ func (f *MemoryFile) releaserDestroyLocked() {
  		}
  		chunk.mapping = 0
  	}
@@ -6063,7 +6063,7 @@ index a2300c0..5531a4b 100644
  	// Kind is the allocation's memory accounting type.
  	Kind usage.MemoryKind
  
-@@ -578,6 +589,10 @@ type AllocOpts struct {
+@@ -583,6 +594,10 @@ type AllocOpts struct {
  	// Mode controls the commitment status of returned pages.
  	Mode AllocationMode
  
@@ -6074,7 +6074,7 @@ index a2300c0..5531a4b 100644
  	// If Huge is true, the allocation should be hugepage-backed if possible.
  	Huge bool
  
-@@ -665,7 +680,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange,
+@@ -670,7 +685,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange,
  	alloc := allocState{
  		length:     length,
  		opts:       opts,
@@ -6083,7 +6083,7 @@ index a2300c0..5531a4b 100644
  		huge:       opts.Huge && f.opts.ExpectHugepages,
  	}
  
-@@ -806,6 +821,13 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
+@@ -811,6 +826,13 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
  		var uwgap unwasteGapIterator
  		uwgap, fr = findRecyclable(unwaste, alloc)
  		if uwgap.Ok() {
@@ -6097,7 +6097,7 @@ index a2300c0..5531a4b 100644
  			alloc.recycled = true
  			unwaste.Insert(uwgap, fr, unwasteInfo{})
  			if !alloc.huge {
-@@ -875,6 +897,9 @@ retryFree:
+@@ -880,6 +902,9 @@ retryFree:
  			End:   ufgap.End(),
  		}
  	}
@@ -6107,7 +6107,7 @@ index a2300c0..5531a4b 100644
  	unfree.Insert(ufgap, fr, unfreeInfo{refs: 1})
  	// These pages should all be known-decommitted; mark them
  	// unknown-commitment, since they can be concurrently committed by the
-@@ -1150,10 +1175,13 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
+@@ -1155,10 +1180,13 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
  		panic(fmt.Sprintf("invalid range: %v", fr))
  	}
  
@@ -6122,7 +6122,7 @@ index a2300c0..5531a4b 100644
  	f.memAcct.MutateFullRange(fr, func(maseg memAcctIterator) bool {
  		ma := maseg.ValuePtr()
  		if ma.knownCommitted {
-@@ -1172,6 +1200,9 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
+@@ -1177,6 +1205,9 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
  }
  
  func (f *MemoryFile) commitFile(fr memmap.FileRange) error {
@@ -6132,7 +6132,7 @@ index a2300c0..5531a4b 100644
  	// "The default operation (i.e., mode is zero) of fallocate() allocates the
  	// disk space within the range specified by offset and len." - fallocate(2)
  	return unix.Fallocate(
-@@ -1238,13 +1269,15 @@ func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
+@@ -1243,13 +1274,15 @@ func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
  	return wroteAll
  }
  
@@ -6150,7 +6150,7 @@ index a2300c0..5531a4b 100644
  }
  
  // HasUniqueRef returns true if all pages in the given range have exactly one
-@@ -1400,7 +1433,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+@@ -1405,7 +1438,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
  
  	// Wake the releaser if we marked any pages as waste. Leave this until just
  	// before unlocking f.mu.
@@ -6159,7 +6159,7 @@ index a2300c0..5531a4b 100644
  		f.haveWaste = true
  		f.releaseCond.Signal()
  	}
-@@ -1455,7 +1488,7 @@ MainLoop:
+@@ -1460,7 +1493,7 @@ MainLoop:
  		for i, unwaste := range []*unwasteSet{&f.unwasteSmall, &f.unwasteHuge} {
  			if uwgap := unwaste.LastLargeEnoughGap(1); uwgap.Ok() {
  				fr := uwgap.Range()
@@ -6168,7 +6168,7 @@ index a2300c0..5531a4b 100644
  					// Leave up to smallWasteKeep for recycling.
  					if f.smallWaste <= smallWasteKeep {
  						continue
-@@ -1484,7 +1517,10 @@ MainLoop:
+@@ -1489,7 +1522,10 @@ MainLoop:
  
  // Preconditions: f.mu must be locked; it may be unlocked and reacquired.
  func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
@@ -6179,7 +6179,7 @@ index a2300c0..5531a4b 100644
  		maseg := f.memAcct.LowerBoundSegmentSplitBefore(fr.Start)
  		for maseg.Ok() && maseg.Start() < fr.End {
  			maseg = f.memAcct.SplitAfter(maseg, fr.End)
-@@ -1507,8 +1543,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
+@@ -1512,8 +1548,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
  		// Decommit the range being released, then mark the released range as
  		// freed.
  		f.mu.Unlock()
@@ -6192,7 +6192,7 @@ index a2300c0..5531a4b 100644
  		f.unfreeSmall.RemoveFullRange(fr)
  		return
  	}
-@@ -1544,8 +1583,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
+@@ -1549,8 +1588,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
  			}
  			hugeFR := memmap.FileRange{firstHugeStart, firstHugeEnd}
  			f.mu.Unlock()
@@ -6205,7 +6205,7 @@ index a2300c0..5531a4b 100644
  			f.unfreeHuge.RemoveFullRange(hugeFR)
  		} else {
  			f.subreleased[firstHugeStart] = newSubrel
-@@ -1600,8 +1642,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
+@@ -1605,8 +1647,11 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
  		}
  	}
  	f.mu.Unlock()
@@ -6218,7 +6218,7 @@ index a2300c0..5531a4b 100644
  	if freeFR.Length() != 0 {
  		f.unfreeHuge.RemoveFullRange(freeFR)
  	}
-@@ -1615,6 +1660,9 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
+@@ -1620,6 +1665,9 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
  	if at.Execute {
  		return safemem.BlockSeq{}, linuxerr.EACCES
  	}
@@ -6228,7 +6228,7 @@ index a2300c0..5531a4b 100644
  
  	if amfl := f.asyncPageLoad.Load(); amfl != nil {
  		if err := amfl.awaitLoad(fr); err != nil {
-@@ -1999,6 +2047,9 @@ func (f *MemoryFile) File() *os.File {
+@@ -2004,6 +2052,9 @@ func (f *MemoryFile) File() *os.File {
  
  // DataFD implements memmap.File.DataFD.
  func (f *MemoryFile) DataFD(fr memmap.FileRange) (int, error) {
@@ -6238,7 +6238,7 @@ index a2300c0..5531a4b 100644
  	if amfl := f.asyncPageLoad.Load(); amfl != nil {
  		if err := amfl.awaitLoad(fr); err != nil {
  			return -1, err
-@@ -2091,6 +2142,9 @@ func (f *MemoryFile) startEvictionGoroutineLocked(user EvictableMemoryUser, info
+@@ -2096,6 +2147,9 @@ func (f *MemoryFile) startEvictionGoroutineLocked(user EvictableMemoryUser, info
  			}
  			if info.ranges.IsEmpty() {
  				delete(f.evictable, user)
@@ -6496,7 +6496,7 @@ index 0000000..1bb1cc0
 +	return n
 +}
 diff --git a/pkg/sentry/pgalloc/save_restore.go b/pkg/sentry/pgalloc/save_restore.go
-index 2a4f1f0..b30c113 100644
+index 8255518..ac5ec1e 100644
 --- a/pkg/sentry/pgalloc/save_restore.go
 +++ b/pkg/sentry/pgalloc/save_restore.go
 @@ -203,7 +203,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
@@ -6576,7 +6576,7 @@ index 2a4f1f0..b30c113 100644
  		default:
  			scanErr = scanPossiblyCommittedRange(fr)
  		}
-@@ -1170,7 +1187,12 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
+@@ -1174,7 +1191,12 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
  	if err := proto.Unmarshal(data, &pb); err != nil {
  		return fmt.Errorf("failed to unmarshal metadata: %w", err)
  	}
@@ -6590,7 +6590,7 @@ index 2a4f1f0..b30c113 100644
  		return fmt.Errorf("failed to import metadata: %w", err)
  	}
  	chunks := f.chunksLoad()
-@@ -1283,6 +1305,14 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
+@@ -1287,6 +1309,14 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
  			continue
  		}
  		maFR := maseg.Range()
@@ -6765,7 +6765,7 @@ index 0000000..b485089
 +	}
 +}
 diff --git a/pkg/sentry/platform/systrap/subprocess.go b/pkg/sentry/platform/systrap/subprocess.go
-index e944494..9cc4790 100644
+index faabd11..d931c19 100644
 --- a/pkg/sentry/platform/systrap/subprocess.go
 +++ b/pkg/sentry/platform/systrap/subprocess.go
 @@ -80,8 +80,9 @@ const (
@@ -6780,7 +6780,7 @@ index e944494..9cc4790 100644
  
  	// sysmsgStackID is a stack ID in subprocess.sysmsgStackPool.
  	sysmsgStackID uint64
-@@ -205,7 +206,7 @@ func initSeccompNotify() {
+@@ -215,7 +216,7 @@ func initSeccompNotify() {
  	}
  }
  
@@ -6789,8 +6789,8 @@ index e944494..9cc4790 100644
  	s.syscallThreadMu.Lock()
  	defer s.syscallThreadMu.Unlock()
  
-@@ -220,7 +221,7 @@ func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool)
- 		thread:  ptraceThread,
+@@ -231,7 +232,7 @@ func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool)
+ 		seccompNotify: atomicbitops.FromInt32(-1),
  	}
  
 -	if err := t.init(seccompNotify); err != nil {
@@ -6798,7 +6798,7 @@ index e944494..9cc4790 100644
  		return fmt.Errorf("failed to create a syscall thread: %w", err)
  	}
  	s.syscallThread = &t
-@@ -243,7 +244,7 @@ func handlePtraceSyscallRequestError(req any, format string, values ...any) {
+@@ -254,7 +255,7 @@ func handlePtraceSyscallRequestError(req any, format string, values ...any) {
  // handlePtraceSyscallRequest executes system calls that can't be run via
  // syscallThread without using ptrace. Look at the description of syscallThread
  // to get more details about its limitations.
@@ -6807,7 +6807,7 @@ index e944494..9cc4790 100644
  	s.syscallThreadMu.Lock()
  	defer s.syscallThreadMu.Unlock()
  	if s.dead.Load() {
-@@ -256,8 +257,8 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
+@@ -267,8 +268,8 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
  		return
  	}
  	runtime.LockOSThread()
@@ -6817,7 +6817,7 @@ index e944494..9cc4790 100644
  		handlePtraceSyscallRequestError(req, err.Error())
  		return
  	}
-@@ -267,7 +268,7 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
+@@ -278,7 +279,7 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
  
  	switch r := req.(type) {
  	case requestThread:
@@ -6826,7 +6826,7 @@ index e944494..9cc4790 100644
  		if err != nil {
  			handlePtraceSyscallRequestError(req, "error initializing thread: %v", err)
  			return
-@@ -360,17 +361,44 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
+@@ -371,17 +372,44 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
  //
  // disablePatching prevents this subprocess from patching syscall
  // instructions in the application's address space.
@@ -6876,7 +6876,7 @@ index e944494..9cc4790 100644
  	requests := make(chan any)
  
  	// Ready.
-@@ -383,41 +411,85 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
+@@ -394,41 +422,85 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
  		sysmsgThreads:     make(map[uint32]*sysmsgThread),
  	}
  	sp.subprocessRefs.InitRefs()
@@ -6970,7 +6970,7 @@ index e944494..9cc4790 100644
  			return nil, err
  		}
  		sp.numSysmsgThreads++
-@@ -426,24 +498,29 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
+@@ -437,24 +509,29 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
  	return sp, nil
  }
  
@@ -7007,7 +7007,7 @@ index e944494..9cc4790 100644
  	contextQueue.init()
  
  	// Map thread context region into the syscall thread.
-@@ -462,10 +539,7 @@ func (s *subprocess) mapSharedRegions() {
+@@ -473,10 +550,7 @@ func (s *subprocess) mapSharedRegions() {
  	s.contextQueue = contextQueue
  
  	// Map thread context region into the sentry.
@@ -7019,7 +7019,7 @@ index e944494..9cc4790 100644
  	sentryThreadContextRegionAddr, errno := hostsyscall.RawSyscall6(
  		unix.SYS_MMAP,
  		0,
-@@ -709,6 +783,9 @@ func (t *thread) wait(outcome waitOutcome) (unix.Signal, error) {
+@@ -718,6 +792,9 @@ func (t *thread) wait(outcome waitOutcome) (unix.Signal, error) {
  		if int(r) != int(t.tid) {
  			return 0, fmt.Errorf("ptrace wait returned %v, expected %v", r, t.tid)
  		}
@@ -7029,7 +7029,7 @@ index e944494..9cc4790 100644
  		switch outcome {
  		case stopped:
  			if !status.Stopped() {
-@@ -744,6 +821,29 @@ func (t *thread) kill() {
+@@ -753,6 +830,29 @@ func (t *thread) kill() {
  	unix.Tgkill(int(t.tgid), int(t.tid), unix.Signal(unix.SIGKILL))
  }
  
@@ -7059,8 +7059,8 @@ index e944494..9cc4790 100644
  // destroy kills and waits on the thread.
  //
  // Note that this should not be used in the general case; the death of threads
-@@ -1049,7 +1149,7 @@ func (s *subprocess) kickSysmsgThread() bool {
- 	if s.numSysmsgThreads < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
+@@ -1083,7 +1183,7 @@ func (s *subprocess) kickSysmsgThread() bool {
+ 	if s.numSysmsgThreads+s.numSysmsgStacksOutOfUse < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
  		s.numSysmsgThreads++
  		s.kickSysmsgMu.Unlock()
 -		if err := s.createSysmsgThread(); err != nil {
@@ -7068,7 +7068,7 @@ index e944494..9cc4790 100644
  			log.Warningf("Unable to create a new stub thread: %s", err)
  			s.kickSysmsgMu.Lock()
  			s.numSysmsgThreads--
-@@ -1138,16 +1238,38 @@ func initSysmsgThreadPriority() {
+@@ -1172,16 +1272,38 @@ func initSysmsgThreadPriority() {
  
  // createSysmsgThread creates a new sysmsg thread.
  // The thread starts processing any available context in the context queue.
@@ -7113,7 +7113,7 @@ index e944494..9cc4790 100644
  	p := <-r.thread
  	if p == nil {
  		return fmt.Errorf("createSysmsgThread: failed to get clone")
-@@ -1177,20 +1299,6 @@ func (s *subprocess) createSysmsgThreadLocked() error {
+@@ -1212,27 +1334,14 @@ func (s *subprocess) createSysmsgThreadLocked() error {
  		return fmt.Errorf("error waiting for new clone: expected SIGSTOP, got %v", sig)
  	}
  
@@ -7126,22 +7126,31 @@ index e944494..9cc4790 100644
 -	if err != nil {
 -		return fmt.Errorf("failed to allocate a new stack: %w", err)
 -	}
--	defer func() {
--		if !success {
--			s.memoryFile.DecRef(fr)
++	// The caller owns fr and releases it on failure unless *exposed is set.
+ 	defer func() {
+-		if success {
+-			return
 -		}
--	}()
+-		if stackMayBeMapped {
++		if !success && stackMayBeMapped {
+ 			p.Warningf("The stub may still map the sysmsg stack, keeping %v and stack ID %d out of use", fr, p.sysmsgStackID)
+ 			s.kickSysmsgMu.Lock()
+ 			s.numSysmsgStacksOutOfUse++
+ 			s.kickSysmsgMu.Unlock()
+-			return
+ 		}
+-		s.memoryFile.DecRef(fr)
+ 	}()
  	sysThread := &sysmsgThread{
  		thread:     p,
- 		subproc:    s,
-@@ -1227,6 +1335,7 @@ func (s *subprocess) createSysmsgThreadLocked() error {
+@@ -1269,6 +1378,7 @@ func (s *subprocess) createSysmsgThreadLocked() error {
+ 	// mapStack can fail after the stub mapped the stack, for example when
+ 	// the Sentry cannot read the result of the mmap.
+ 	stackMayBeMapped = true
++	*exposed = true
+ 	err = sysThread.mapStack(sysmsgStackAddr, true)
  	if err != nil {
  		return fmt.Errorf("mmap failed: %w", err)
- 	}
-+	*exposed = true
- 
- 	if err := sysThread.init(sentryStackAddr, sysmsgStackAddr); err != nil {
- 		return err
 diff --git a/pkg/sentry/platform/systrap/subprocess_unsafe.go b/pkg/sentry/platform/systrap/subprocess_unsafe.go
 index aa91013..19df871 100644
 --- a/pkg/sentry/platform/systrap/subprocess_unsafe.go
@@ -7178,7 +7187,7 @@ index aa91013..19df871 100644
  
  func saveFPState(ctx *sharedContext, ac *arch.Context64) {
 diff --git a/pkg/sentry/platform/systrap/syscall_thread.go b/pkg/sentry/platform/systrap/syscall_thread.go
-index 608ef55..be86195 100644
+index 4634f9a..d1309c7 100644
 --- a/pkg/sentry/platform/systrap/syscall_thread.go
 +++ b/pkg/sentry/platform/systrap/syscall_thread.go
 @@ -28,9 +28,7 @@ import (
@@ -7188,10 +7197,10 @@ index 608ef55..be86195 100644
 -	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
  	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 -	"gvisor.dev/gvisor/pkg/sentry/usage"
+ 	"gvisor.dev/gvisor/pkg/sync"
  )
  
- // syscallThreadMessageSize is the size of the syscall message, which consists
-@@ -82,29 +80,21 @@ type syscallThread struct {
+@@ -128,29 +126,21 @@ type syscallThread struct {
  	seccompNotifyResp linux.SeccompNotifResp
  }
  
@@ -7223,12 +7232,12 @@ index 608ef55..be86195 100644
  	}
  
  	if seccompNotify && seccompNotifyIsSupported {
- 		if t.seccompNotify, err = t.installSeccompNotify(); err != nil {
+ 		if err = t.installSeccompNotify(); err != nil {
 -			t.destroy()
  			return fmt.Errorf("failed to install seccomp notify rules: %w", err)
  		}
  	}
-@@ -118,7 +108,6 @@ func (t *syscallThread) init(seccompNotify bool) error {
+@@ -164,7 +154,6 @@ func (t *syscallThread) init(seccompNotify bool) error {
  		unix.MAP_SHARED|unix.MAP_FILE,
  		uintptr(t.subproc.memoryFile.FD()), uintptr(fr.Start))
  	if errno != 0 {
@@ -7236,19 +7245,19 @@ index 608ef55..be86195 100644
  		return fmt.Errorf("mmap failed: %v", errno)
  	}
  	t.sentryAddr = sentryAddr
-@@ -127,7 +116,10 @@ func (t *syscallThread) init(seccompNotify bool) error {
+@@ -173,7 +162,10 @@ func (t *syscallThread) init(seccompNotify bool) error {
  	return nil
  }
  
 -func (t *syscallThread) destroy() {
++// releaseSentryMappings releases what the Sentry holds for the thread. The
++// message pages belong to the subprocess's backing, which a failed setup
++// releases with the stub killed, so nothing is unmapped from the stub here.
 +func (t *syscallThread) releaseSentryMappings() {
-+	if t.seccompNotify != nil {
-+		t.seccompNotify.Close()
-+	}
+ 	closeSeccompNotifyFD(&t.seccompNotify)
  	if t.sentryAddr != 0 {
  		errno := hostsyscall.RawSyscallErrno(
- 			unix.SYS_MUNMAP,
-@@ -135,19 +127,9 @@ func (t *syscallThread) destroy() {
+@@ -182,20 +174,9 @@ func (t *syscallThread) destroy() {
  			syscallThreadMessageSize,
  			0)
  		if errno != 0 {
@@ -7260,7 +7269,8 @@ index 608ef55..be86195 100644
 -			arch.SyscallArgument{Value: t.stubAddr},
 -			arch.SyscallArgument{Value: syscallThreadMessageSize})
 -		if err != nil {
--			t.thread.Warningf("munmap failed: %v", err)
+-			t.thread.Warningf("Cannot unmap the syscall thread message from the stub, keeping %v and stack ID %d out of use: %v", t.stackRange, t.thread.sysmsgStackID, err)
+-			return
 +			panic(fmt.Sprintf("munmap failed: %v", errno))
  		}
  	}
@@ -7268,12 +7278,12 @@ index 608ef55..be86195 100644
 -	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
  }
  
- func (t *syscallThread) installSeccompNotify() (*os.File, error) {
+ func (t *syscallThread) installSeccompNotify() error {
 diff --git a/pkg/sentry/platform/systrap/systrap.go b/pkg/sentry/platform/systrap/systrap.go
-index 3e31921..12a88dc 100644
+index 2f73359..d24f5a8 100644
 --- a/pkg/sentry/platform/systrap/systrap.go
 +++ b/pkg/sentry/platform/systrap/systrap.go
-@@ -307,7 +307,7 @@ func New(opts platform.Options) (*Systrap, error) {
+@@ -308,7 +308,7 @@ func New(opts platform.Options) (*Systrap, error) {
  		maxChildThreads = maxSysmsgThreads + 1
  	}
  
@@ -7282,7 +7292,7 @@ index 3e31921..12a88dc 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -334,7 +334,7 @@ func New(opts platform.Options) (*Systrap, error) {
+@@ -335,7 +335,7 @@ func New(opts platform.Options) (*Systrap, error) {
  		// Create the source process for the global pool. This must be
  		// done before initializing any other processes.
  		usesSeccompNotify := false
@@ -7291,7 +7301,7 @@ index 3e31921..12a88dc 100644
  		if err != nil {
  			stubErr = fmt.Errorf("initialize systrap: %w", err)
  			return
-@@ -403,7 +403,18 @@ func (*Systrap) MaxUserAddress() hostarch.Addr {
+@@ -404,7 +404,18 @@ func (*Systrap) MaxUserAddress() hostarch.Addr {
  // process/thread inherits an accurate value with a completely patchable
  // address space.
  func (p *Systrap) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.AddressSpace, error) {
@@ -7311,7 +7321,7 @@ index 3e31921..12a88dc 100644
  }
  
  // NewContext returns an interruptible platformContext.
-@@ -431,14 +442,16 @@ func init() {
+@@ -432,14 +443,16 @@ func init() {
  	platform.Register("systrap", &constructor{})
  }
  
@@ -7532,10 +7542,10 @@ index 41493ac..1d0c24d 100644
  	// by mmap(2) or mprotect(2) will be ignored. (Memory protections required
  	// by the target of the mapping are never ignored.)
 diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
-index be3a0e4..bb19869 100644
+index 40f8d6e..95b41ed 100644
 --- a/runsc/boot/controller.go
 +++ b/runsc/boot/controller.go
-@@ -425,7 +425,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
+@@ -428,7 +428,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
  	}
  
  	// Create the main MemoryFile.
@@ -7544,7 +7554,7 @@ index be3a0e4..bb19869 100644
  	if err != nil {
  		return fmt.Errorf("creating memory file: %v", err)
  	}
-@@ -774,6 +774,20 @@ func (cm *containerManager) Signal(args *sentryapi.SignalArgs, _ *struct{}) erro
+@@ -777,6 +777,20 @@ func (cm *containerManager) Signal(args *sentryapi.SignalArgs, _ *struct{}) erro
  	return cm.l.signal(args.CID, args.PID, args.Signo, args.Mode)
  }
  
@@ -7566,7 +7576,7 @@ index be3a0e4..bb19869 100644
  func (cm *containerManager) CreateTraceSession(args *sentryapi.CreateTraceSessionArgs, _ *struct{}) error {
  	log.Debugf("containerManager.CreateTraceSession: config: %+v", args.Config)
 diff --git a/runsc/boot/loader.go b/runsc/boot/loader.go
-index 8ed6683..75f2080 100644
+index 84d55d1..d36081a 100644
 --- a/runsc/boot/loader.go
 +++ b/runsc/boot/loader.go
 @@ -206,7 +206,8 @@ func (s loaderState) String() string {
@@ -7579,7 +7589,7 @@ index 8ed6683..75f2080 100644
  
  	// ctrl is the control server.
  	ctrl *controller
-@@ -707,6 +708,7 @@ func New(args Args) (*Loader, error) {
+@@ -715,6 +716,7 @@ func New(args Args) (*Loader, error) {
  
  	eid := execID{cid: args.ID}
  	l := &Loader{
@@ -7587,7 +7597,7 @@ index 8ed6683..75f2080 100644
  		sandboxID:    args.ID,
  		freeOSMemory: runtimedebug.FreeOSMemory,
  		noRootContainer: noRootContainer{
-@@ -837,7 +839,7 @@ func New(args Args) (*Loader, error) {
+@@ -845,7 +847,7 @@ func New(args Args) (*Loader, error) {
  		}
  		unix.Close(args.CPUDMALatencyFD)
  	}
@@ -7596,7 +7606,7 @@ index 8ed6683..75f2080 100644
  	if err != nil {
  		return nil, fmt.Errorf("creating platform: %w", err)
  	}
-@@ -855,7 +857,7 @@ func New(args Args) (*Loader, error) {
+@@ -864,7 +866,7 @@ func New(args Args) (*Loader, error) {
  	}
  
  	// Create memory file.
@@ -7605,7 +7615,7 @@ index 8ed6683..75f2080 100644
  	if err != nil {
  		return nil, fmt.Errorf("creating memory file: %w", err)
  	}
-@@ -1242,7 +1244,7 @@ func (l *Loader) Destroy() {
+@@ -1251,7 +1253,7 @@ func (l *Loader) Destroy() {
  	refs.OnExit()
  }
  
@@ -7614,7 +7624,7 @@ index 8ed6683..75f2080 100644
  	platformName := conf.Platform
  	p, err := platform.Lookup(conf.Platform)
  	if err != nil {
-@@ -1260,6 +1262,8 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
+@@ -1269,6 +1271,8 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
  		SandboxID:              sandboxID,
  		StartupTimer:           startupTimer,
  		PinRing:                pinRing,
@@ -7623,7 +7633,7 @@ index 8ed6683..75f2080 100644
  	})
  	if err != nil {
  		return nil, err
-@@ -1278,7 +1282,16 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
+@@ -1287,7 +1291,16 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
  	return plat, nil
  }
  
@@ -7641,7 +7651,7 @@ index 8ed6683..75f2080 100644
  	const memfileName = "runsc-memory"
  	memfd, err := memutil.CreateMemFD(memfileName, 0)
  	if err != nil {
-@@ -1287,6 +1300,8 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile,
+@@ -1296,6 +1309,8 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile,
  	memfile := os.NewFile(uintptr(memfd), memfileName)
  
  	mfopts := pgalloc.MemoryFileOpts{
@@ -8143,10 +8153,10 @@ index 0000000..d26fa8e
 +	}
 +}
 diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
-index 990f4e5..e43bc88 100644
+index f429c67..86b2848 100644
 --- a/runsc/boot/restore.go
 +++ b/runsc/boot/restore.go
-@@ -393,7 +393,7 @@ func (r *restorer) restore(l *Loader) error {
+@@ -401,7 +401,7 @@ func (r *restorer) restore(l *Loader) error {
  	r.timer.Reached("specs validated")
  
  	tscOffset, willJumpBackwards := r.computeTSCOffset()
@@ -8276,7 +8286,7 @@ index 0000000..dea51c7
 +	return subcommands.ExitSuccess
 +}
 diff --git a/runsc/cmd/sentry/sentrycmd/boot.go b/runsc/cmd/sentry/sentrycmd/boot.go
-index f7192f8..034c9b4 100644
+index b830f46..54c65c9 100644
 --- a/runsc/cmd/sentry/sentrycmd/boot.go
 +++ b/runsc/cmd/sentry/sentrycmd/boot.go
 @@ -349,6 +349,29 @@ func (b *Boot) willReexec() bool {
@@ -8363,10 +8373,10 @@ index 0000000..cfdfc0a
 +	}
 +}
 diff --git a/runsc/config/config.go b/runsc/config/config.go
-index 85c295d..8f641b7 100644
+index 23ba24c..5ca0f61 100644
 --- a/runsc/config/config.go
 +++ b/runsc/config/config.go
-@@ -403,6 +403,9 @@ type Config struct {
+@@ -407,6 +407,9 @@ type Config struct {
  	// AppHugePages enables support for application huge pages.
  	AppHugePages bool `flag:"app-huge-pages"`
  
@@ -8377,7 +8387,7 @@ index 85c295d..8f641b7 100644
  	NVProxy bool `flag:"nvproxy"`
  
 diff --git a/runsc/config/flags.go b/runsc/config/flags.go
-index 4e02946..895cbca 100644
+index 05af2d7..d9bcb39 100644
 --- a/runsc/config/flags.go
 +++ b/runsc/config/flags.go
 @@ -144,6 +144,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
@@ -8389,10 +8399,10 @@ index 4e02946..895cbca 100644
  	// Flags that control sandbox runtime behavior: FS related.
  	flagSet.Var(fileAccessTypePtr(FileAccessExclusive), "file-access", "specifies which filesystem validation to use for the root mount: exclusive (default), shared.")
 diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
-index 0311368..ee04a48 100644
+index 5aa9bd3..59c7346 100644
 --- a/runsc/sandbox/sandbox.go
 +++ b/runsc/sandbox/sandbox.go
-@@ -2143,6 +2143,13 @@ func (s *Sandbox) SignalContainer(cid string, sig unix.Signal, all bool) error {
+@@ -2145,6 +2145,13 @@ func (s *Sandbox) SignalContainer(cid string, sig unix.Signal, all bool) error {
  	return nil
  }
  
