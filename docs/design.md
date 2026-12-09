@@ -49,7 +49,11 @@ runsc processes and network helpers; start is `runsc restore` from there on a fr
 cores. gVisor keeps the overlay's writable layer in sandbox memory, with its backing file unlinked, so a checkpoint is
 the way to keep the files of a stopped sandbox without root. The processes that commands started do not survive the
 restore; the sandbox's own keep-alive process does. A checkpoint is about the size of the sandbox's committed memory,
-which includes the files it wrote, and stays on the node until start, delete or `--stopped-ttl` (a day).
+which includes the files it wrote, and stays on the node until start, delete or `--stopped-ttl` (a day). After a
+completed save, `runsc checkpoint` waits up to 2 min for the sandbox's process to exit; when only that wait fails, the
+stop keeps the checkpoint (the save already ended the sandbox) and finishes as usual, and any other failure removes
+the partial checkpoint and the stop fails (500). runsc restores only a checkpoint the same runsc version wrote, so a
+node's runsc is changed while it has no stopped sandboxes.
 
 ## Network
 

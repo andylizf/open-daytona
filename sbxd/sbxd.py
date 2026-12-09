@@ -70,6 +70,9 @@ GB = 1 << 30
 OUTPUT_HEAD = 4 << 20
 OUTPUT_TAIL = 4 << 20
 KILL_GRACE = 10
+# `runsc checkpoint` fails with this after a completed save when the sandbox's process does not exit within its 2 min
+# wait (gVisor runsc/sandbox/sandbox.go, Checkpoint): the checkpoint is whole and the sandbox already ended.
+CKPT_SAVED_EXIT_WAIT = "waiting for checkpointed sandbox"
 DOCKER_CAPS = ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW",
                "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT",
                "CAP_KILL", "CAP_AUDIT_WRITE"]
@@ -1373,7 +1376,11 @@ class Sandbox:
         rmtree(ck)
         os.makedirs(ck)
         r = builder.run(self.R("checkpoint", "--image-path=" + ck, self.cid), timeout=1800)
-        if r["rc"] != 0:
+        if r["rc"] != 0 and CKPT_SAVED_EXIT_WAIT in r["out"]:
+            # The save completed and ended the sandbox; only runsc's wait for its process to exit failed (2 min).
+            # The checkpoint is the only copy of the sandbox's files: keep it, and `delete --force` below ends it.
+            LOG("checkpoint_exit_wait_failed", id=self.id, out=r["out"][-300:])
+        elif r["rc"] != 0:
             rmtree(ck)
             raise ApiError(500, "checkpoint failed rc=%s: %s" % (r["rc"], r["out"][-800:]))
         builder.run(self.R("delete", "--force", self.cid), timeout=120)

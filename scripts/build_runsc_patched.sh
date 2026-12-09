@@ -90,8 +90,9 @@ ld="-s -w -X gvisor.dev/gvisor/runsc/version.version=$label"
   go build -trimpath -ldflags "$ld" -o "$stage/gvisor-bin/runsc-metric-server" ./runsc/cmd/metricserver
   go build -trimpath -ldflags "$ld" -o "$stage/gvisor-bin/checkpointgofer" ./runsc/checkpointgofer
 )
-chmod 755 "$stage/runsc" "$stage"/gvisor-bin/*
+chmod 755 "$stage/runsc" "$stage/gvisor-bin" "$stage"/gvisor-bin/*
 (cd "$stage" && sha256sum runsc gvisor-bin/* > FILES.sha256)
+chmod 644 "$stage/FILES.sha256"   # modes set here, not left to the builder's umask
 out=$dist/runsc-$label-$arch.tar.gz
 # a reproducible tarball: sorted entries, owner root, permission bits only, fixed mtimes, no extended attributes
 # (macOS tar would add com.apple.* headers and the builder's user name)
