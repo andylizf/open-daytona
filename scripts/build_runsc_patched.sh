@@ -92,8 +92,8 @@ ld="-s -w -X gvisor.dev/gvisor/runsc/version.version=$label"
 chmod 755 "$stage/runsc" "$stage"/gvisor-bin/*
 (cd "$stage" && sha256sum runsc gvisor-bin/* > FILES.sha256)
 out=$dist/runsc-$label-$arch.tar.gz
-# a reproducible tarball: sorted entries, owner root, fixed mtimes, no extended attributes (macOS tar would add
-# com.apple.* headers and the builder's user name)
+# a reproducible tarball: sorted entries, owner root, permission bits only, fixed mtimes, no extended attributes
+# (macOS tar would add com.apple.* headers and the builder's user name)
 python3 - "$stage" "$out" <<'PY'
 import gzip, os, sys, tarfile
 stage, out = sys.argv[1], sys.argv[2]
@@ -103,6 +103,7 @@ with open(out, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, file
         tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
     for name in names:
         ti = tf.gettarinfo(os.path.join(stage, name), arcname=name)
+        ti.mode &= 0o777  # no setgid a parent directory passed down (as on GPFS), so every host builds the same bytes
         ti.uid = ti.gid = 0
         ti.uname = ti.gname = "root"
         ti.mtime = 1794787200  # 2026-11-16 00:00 UTC, the upstream release date
