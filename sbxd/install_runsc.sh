@@ -44,7 +44,7 @@ case "$ARCH" in
 esac
 LABEL=release-20261123.0-134-devpts-isig1-cow1-recyc2-mapr1-segv1-admit2
 PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261123.0-134-devpts-isig1-cow1-recyc2-mapr1-segv1-admit2/runsc-$LABEL-amd64.tar.gz
-PATCHED_SHA256=3c880e4c52a322f5143ae2d701e7be053ffb40cfaf867cc31f506a413c8b1991
+PATCHED_SHA256=437a2e63bc335e6972e7677f98816d2b727e29e34ac4c09525767c0a7d3b2da7
 if [ "$ARCH" = x86_64 ]; then
   BUSYBOX_URL=${BUSYBOX_URL:-https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox}
   BUSYBOX_SHA256=${BUSYBOX_SHA256:-6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348}

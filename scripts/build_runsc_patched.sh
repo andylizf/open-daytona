@@ -30,6 +30,7 @@
 #   needs: git, Go 1.21+ (it fetches go1.27.3 itself), curl, sha256sum/sha512sum, network access
 #   work dir: ./tmp/runsc-build (the gVisor checkout, about 300 MB; reused across runs)
 set -euo pipefail
+export LC_ALL=C   # FILES.sha256 lists gvisor-bin/* in glob order, which follows the locale's collation
 arch=${1:-amd64}
 case "$arch" in amd64) upstream_arch=x86_64 ;; *) echo "only amd64 is supported (see the header)" >&2; exit 2 ;; esac
 root=$(cd "$(dirname "$0")/.." && pwd)

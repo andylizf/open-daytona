@@ -27,7 +27,7 @@ runsc and its Go sidecars (gvisor_sentry, runsc-netgofer, runsc-metric-server, c
 commit with the patches applied by scripts/build_runsc_patched.sh; the C sidecars (gvisor-proc-umounter,
 gvisor-sentry-prewarmer, runsc-fd-parking) are taken unchanged from gVisor's release 20261123.0. The binaries are the
 release asset runsc-20261123.0-134-devpts-isig1-cow1-recyc2-mapr1-segv1-admit2 of https://github.com/andylizf/open-daytona,
-tarball sha256 3c880e4c52a322f5143ae2d701e7be053ffb40cfaf867cc31f506a413c8b1991. The Go binaries also contain the Go
+tarball sha256 437a2e63bc335e6972e7677f98816d2b727e29e34ac4c09525767c0a7d3b2da7. The Go binaries also contain the Go
 standard library and the Go modules listed in gVisor's go.mod at that commit, each under its own license.
 
 BusyBox 1.35.0, GNU General Public License version 2
