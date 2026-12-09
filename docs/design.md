@@ -215,7 +215,10 @@ any other runsc flag to GPU sandboxes. A GPU sandbox cannot be stopped: gVisor's
 
 Measured on one H200 node of a Slurm cluster (driver 615.71.10, gVisor release-20261123.2, a 1-GPU allocation of an
 8-GPU node): in the sandbox, `nvidia-smi -L` lists that one H200, `torch.cuda.device_count()` is 1 with torch 2.5.1
-(CUDA 12.1), and a bf16 8192x8192 matmul runs 50 times in 0.18 s.
+(CUDA 12.1), and a bf16 8192x8192 matmul runs 50 times in 0.18 s. With the runsc `install_runsc.sh` installs, on one
+H100 node of the same cluster (driver 620.70.10, `open-daytona up` with no `--nvproxy-flags`): `nvidia-smi` in a
+1-GPU sandbox lists that H100 with driver 620.70.10, torch 2.6.0 (CUDA 12.4) sees 1 GPU, and one fp32 8192x8192
+matmul takes 0.19 s.
 
 `/dev/shm` is a 64 MiB tmpfs, as Docker gives it, for every sandbox; `shm_mb` sizes it (Docker's `--shm-size`;
 PyTorch data loaders need more than 64 MiB).
