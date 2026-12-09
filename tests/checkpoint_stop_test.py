@@ -33,6 +33,8 @@ def stop(checkpoint_rc, checkpoint_out):
 
     def run(cmd, timeout=600, **_):
         calls.append(cmd[1])
+        if cmd[1] == "checkpoint" and timeout < 1800 + 120:  # a save of up to 30 min, then runsc's 2 min exit wait
+            calls.append("timeout %s" % timeout)
         if cmd[1] == "checkpoint":
             open(os.path.join(d, "ckpt", "checkpoint.img"), "w").close()
             return {"rc": checkpoint_rc, "out": checkpoint_out}
@@ -59,4 +61,8 @@ check("saved, exit wait failed: checkpoint kept, deleted", kept and code is None
 calls, kept, code, meta = stop(128, 'checkpointing container "c1": no space left on device')
 check("save failed: checkpoint removed, 500", not kept and code == 500 and calls == ["checkpoint"]
       and "stopped" not in meta, (calls, kept, code))
+calls, kept, code, meta = stop(128, 'checkpointing container "c1": creating checkpoint state file '
+                                    '"/x/waiting for checkpointed sandbox/ckpt": permission denied')
+check("save failed, marker text in a path: removed, 500", not kept and code == 500 and calls == ["checkpoint"],
+      (calls, kept, code))
 sys.exit(1 if fails else 0)
