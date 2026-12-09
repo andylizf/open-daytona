@@ -49,7 +49,11 @@ runsc processes and network helpers; start is `runsc restore` from there on a fr
 cores. gVisor keeps the overlay's writable layer in sandbox memory, with its backing file unlinked, so a checkpoint is
 the way to keep the files of a stopped sandbox without root. The processes that commands started do not survive the
 restore; the sandbox's own keep-alive process does. A checkpoint is about the size of the sandbox's committed memory,
-which includes the files it wrote, and stays on the node until start, delete or `--stopped-ttl` (a day).
+which includes the files it wrote, and stays on the node until start, delete or `--stopped-ttl` (a day). After a
+completed save, `runsc checkpoint` waits up to 2 min for the sandbox's process to exit; when only that wait fails, the
+stop keeps the checkpoint (the save already ended the sandbox) and finishes as usual, and any other failure removes
+the partial checkpoint and the stop fails (500). runsc restores only a checkpoint the same runsc version wrote, so a
+node's runsc is changed while it has no stopped sandboxes.
 
 ## Network
 
@@ -203,15 +207,18 @@ A create with `gpu=N` takes N free GPUs for the sandbox's whole life and runs it
    what it may open.
 
 The image's CUDA runtime must be one the host driver supports, as under Docker. nvproxy supports a list of driver
-versions (`runsc nvproxy list-supported-drivers`); the runsc `install_runsc.sh` installs lists 39 versions, from
-535.129.03 to 620.70.06 (615.71.09, 615.71.10 and 615.78.08 among them). A newer driver needs a newer gVisor release
-(`GVISOR_RELEASE=<release> sbxd/install_runsc.sh --upstream <dir>`, without this repository's runsc patches), or
-`--nvproxy-flags=--nvproxy-allow-unsupported-driver` at your own risk. `--nvproxy-flags` passes any other runsc flag
-to GPU sandboxes. A GPU sandbox cannot be stopped: gVisor's checkpoint does not cover nvproxy.
+versions (`runsc nvproxy list-supported-drivers`); the runsc `install_runsc.sh` installs lists 40 versions, from
+535.129.03 to 620.70.10 (615.71.09, 615.71.10, 615.78.08, 620.70.06 and 620.70.10 among them). A newer driver needs a
+newer gVisor release (`GVISOR_RELEASE=<release> sbxd/install_runsc.sh --upstream <dir>`, without this repository's
+runsc patches), or `--nvproxy-flags=--nvproxy-allow-unsupported-driver` at your own risk. `--nvproxy-flags` passes
+any other runsc flag to GPU sandboxes. A GPU sandbox cannot be stopped: gVisor's checkpoint does not cover nvproxy.
 
 Measured on one H200 node of a Slurm cluster (driver 615.71.10, gVisor release-20261123.2, a 1-GPU allocation of an
 8-GPU node): in the sandbox, `nvidia-smi -L` lists that one H200, `torch.cuda.device_count()` is 1 with torch 2.5.1
-(CUDA 12.1), and a bf16 8192x8192 matmul runs 50 times in 0.18 s.
+(CUDA 12.1), and a bf16 8192x8192 matmul runs 50 times in 0.18 s. With the runsc `install_runsc.sh` installs, on one
+H100 node of the same cluster (driver 620.70.10, `open-daytona up` with no `--nvproxy-flags`): `nvidia-smi` in a
+1-GPU sandbox lists that H100 with driver 620.70.10, torch 2.6.0 (CUDA 12.4) sees 1 GPU, and one fp32 8192x8192
+matmul takes 0.19 s.
 
 `/dev/shm` is a 64 MiB tmpfs, as Docker gives it, for every sandbox; `shm_mb` sizes it (Docker's `--shm-size`;
 PyTorch data loaders need more than 64 MiB).

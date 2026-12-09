@@ -33,7 +33,7 @@ its daemon hands them to sandboxes created with `gpu=N`. The cluster's Slurm mus
 `install_runsc.sh` installs must support the nodes' driver: compare `bin/runsc nvproxy list-supported-drivers` with
 the version in `/proc/driver/nvidia/version`. For a driver it does not list, point `SBX_RUNSC_DIR` at a newer gVisor
 release installed with `GVISOR_RELEASE=<release> bash sbxd/install_runsc.sh --upstream $SBX_HOME/gpu` (then
-`SBX_RUNSC_DIR=$SBX_HOME/gpu/bin`), which lacks this repository's two runsc patches.
+`SBX_RUNSC_DIR=$SBX_HOME/gpu/bin`), which lacks this repository's six runsc patches.
 Run GPU pilots as their own pool (its own `SBX_CONFIG`, `SBX_JOB_NAME` and registry) or beside CPU pilots in one: the
 gateway sends creates without GPUs to nodes without GPUs while it can. Compute nodes without internet access get their
 images from the shared cache: build or pull them once where there is internet (`POST /v1/prebuild` on a daemon there
